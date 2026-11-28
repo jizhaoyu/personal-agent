@@ -14,8 +14,11 @@
     "package:android": "npm run build && node scripts/package-android.cjs",
     "package:trial": "npm run build && node scripts/package-trial.cjs",
     "preview": "vite preview",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node scripts/test.mjs",
     "test:native": "node scripts/test-native.cjs",
+    "test:idb": "node tests/indexeddb-v5.runtime.cjs",
+    "audit:deps": "npm audit --registry=https://registry.npmjs.org --audit-level=high",
     "prepare:sqlite": "node scripts/prepare-sqlite.cjs",
     "postinstall": "node scripts/prepare-sqlite.cjs"
   },

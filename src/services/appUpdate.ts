@@ -407,8 +407,12 @@ export async function openReleaseExternalUrl(
   const safeUrl = validateReleaseExternalUrl(rawUrl);
   if (!safeUrl) return false;
   if (electronAPI?.openExternalUrl) {
-    const res = await electronAPI.openExternalUrl(safeUrl);
-    return !!res?.opened;
+    try {
+      const res = await electronAPI.openExternalUrl(safeUrl);
+      return !!res?.opened;
+    } catch {
+      return false;
+    }
   }
   if (typeof window !== 'undefined' && typeof window.open === 'function') {
     window.open(safeUrl, '_blank', 'noopener,noreferrer');

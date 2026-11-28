@@ -20,7 +20,7 @@ export interface QueryPage<T = any> { items: T[]; nextCursor?: string | null; to
 export interface RecordMutation { kind: RecordKind; id: string; before: any | null; after: any | null }
 const LIFE_DRAFT_STORAGE_KEY = 'looma_life_capture_draft_v1';
 const MAX_LIFE_DRAFT_LENGTH = 12000;
-const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
+const copy = <T,>(value: T): T => (typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(value) : JSON.parse(JSON.stringify(value)));
 const emptyCurrent = (): AppSnapshotV4 => makeBootstrap({ settings: DEFAULT_PUBLIC_SETTINGS, mode: 'life', revisions: { life: 0, work: 0 } }, [], { space: 'life' }).snapshot;
 const onlyPublicSettings = (settings: AppSettings) => Object.fromEntries(Object.keys(DEFAULT_PUBLIC_SETTINGS).filter(key => settings[key] !== undefined).map(key => [key, settings[key]]));
 
@@ -61,6 +61,13 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
     partitionRefreshSequence.life++; partitionRefreshSequence.work++;
     initialized = undefined; current = emptyCurrent(); stats = {};
   }
+  const syncMemoryAuth = (settings: any) => {
+    try {
+      if (typeof window !== 'undefined') (window.electronAPI as any)?.syncMemoryAuthorization?.(settings?.memoryModelEnabled === true);
+    } catch { /* ignore bridge sync error */ }
+  };
+  let supportsGetMany: boolean | undefined;
+  let supportsRelatedIds: boolean | undefined;
   function applySettingsUpdate(result: any, patch?: Record<string, any>) {
     const nextSettings = result && typeof result === 'object' && !Array.isArray(result) && !('ok' in result)
       ? { ...current.settings, ...result }
@@ -68,6 +75,7 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
         ? { ...current.settings, ...patch }
         : current.settings;
     current = { ...current, settings: nextSettings };
+    syncMemoryAuth(nextSettings);
     emit();
   }
   function canPatchTransactionLocally(space: WorkspaceMode, command: any, result: any): boolean {
@@ -196,6 +204,7 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
         loadedSpaces.add(space);
         spaceStats[space] = result.stats;
         if (space === active) stats = result.stats;
+        syncMemoryAuth(current.settings);
         emit();
       }
       return { snapshot: current, stats: result.stats };
@@ -245,15 +254,47 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
     },
     async get<T = any>(space: WorkspaceMode, kind: RecordKind, id: string): Promise<T | null> { await api.initialize(); const result = await backend.request({ op: 'get', space, kind, id });
       if (result?.ok === false) throw new Error(result.error || '读取失败。'); return result; },
+    async getMany<T = any>(space: WorkspaceMode, kind: RecordKind, ids: string[]): Promise<Record<string, T | null>> {
+      const uniqueIds = [...new Set(ids)];
+      if (!uniqueIds.length) return {};
+      await api.initialize();
+      if (supportsGetMany !== false) {
+        try {
+          const out: Record<string, T | null> = {};
+          for (let i = 0; i < uniqueIds.length; i += 500) {
+            const chunk = uniqueIds.slice(i, i + 500);
+            const result = await backend.request({ op: 'getMany', space, kind, ids: chunk });
+            if (result?.ok === true && result.items && typeof result.items === 'object') {
+              supportsGetMany = true;
+              Object.assign(out, result.items);
+              continue;
+            }
+            if (result?.ok === false && !/不支持|未知|Unexpected/i.test(result.error || '')) {
+              throw new Error(result.error || '批量读取失败。');
+            }
+            supportsGetMany = false;
+            break;
+          }
+          if (supportsGetMany !== false) return out;
+        } catch (error: any) {
+          if (!/不支持|未知|Unexpected/i.test(error?.message || '')) throw error;
+          supportsGetMany = false;
+        }
+      }
+      const fetched = await Promise.all(uniqueIds.map(async id => [id, await api.get<T>(space, kind, id)] as const));
+      return Object.fromEntries(fetched);
+    },
     async transaction(space: WorkspaceMode, mutations: RecordMutation[], options: { id?: string; baseRevision?: number; sourceMessageId?: string; sourceText?: string; event?: boolean; redactSourceIds?: string[] } = {}): Promise<MutationResult> {
       if (!mutations.length) return { ok: true, receipts: [] };
       return api.request({ op: 'transaction', space, id: options.id || newId('batch'), ...options, mutations });
     },
     async upsert(space: WorkspaceMode, kind: RecordKind, values: any[], event = false): Promise<void> {
+      const ids = values.map(after => (['wallet', 'rpg'].includes(kind) ? kind : after.id));
+      const existing = await api.getMany(space, kind, ids);
       const mutations: RecordMutation[] = [];
       for (const after of values) {
         const id = ['wallet', 'rpg'].includes(kind) ? kind : after.id;
-        const before = await api.get(space, kind, id);
+        const before = existing[id] ?? null;
         if (!sameValue(before, after)) mutations.push({ kind, id, before, after });
       }
       const result = await api.transaction(space, mutations, { event, sourceText: '用户确认编辑' });
@@ -357,7 +398,15 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
         return { outcome: 'committed', closureId: reply.closureId || closureId, eventId: reply.eventId || eventId, ...(refreshWarning ? { refreshWarning } : {}) } as CaptureCommitResult;
       })();
       // Keep only the current working set; backend idempotency remains durable.
-      if (captures.size > 100) for (const key of captures.keys()) { if (key !== proposal.id) { captures.delete(key); break; } }
+      if (captures.size > 100) {
+        let evicted = false;
+        for (const [key, item] of captures.entries()) {
+          if (key !== proposal.id && !item.uncertain) { captures.delete(key); evicted = true; break; }
+        }
+        if (!evicted) {
+          for (const key of captures.keys()) { if (key !== proposal.id) { captures.delete(key); break; } }
+        }
+      }
       return owned.promise;
     },
     async setItemState(kind: 'task' | 'followup', item: ProjectTaskItem | FollowUpItem, done: boolean): Promise<CaptureCommitResult> {
@@ -438,8 +487,9 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
     async getMessages(space: WorkspaceMode): Promise<Message[]> { return (await api.query<Message>(space, 'message')).items.reverse(); },
     async saveMessages(messages: Message[], space: WorkspaceMode) {
       // Saving a short UI window only appends missing IDs; it cannot truncate or rewrite original history.
+      const existing = await api.getMany(space, 'message', messages.map(m => m.id));
       const mutations: RecordMutation[] = [];
-      for (const after of messages) if (!(await api.get(space, 'message', after.id))) mutations.push({ kind: 'message', id: after.id, before: null, after });
+      for (const after of messages) if (!existing[after.id]) mutations.push({ kind: 'message', id: after.id, before: null, after });
       const result = await api.transaction(space, mutations);
       if (!result.ok) throw new Error(result.error || '原文未保存。');
     },
@@ -457,9 +507,12 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
     async getWalletCard(): Promise<WalletCardState> { await api.initialize(); return copy(current.partitions.life.wallet); },
     async saveWalletCard(wallet: WalletCardState) {
       const { entries, ...config } = wallet;
-      const before = await api.get('life', 'wallet', 'wallet');
+      const [before, existingEntries] = await Promise.all([
+        api.get('life', 'wallet', 'wallet'),
+        api.getMany('life', 'expense', entries.map(e => e.id)),
+      ]);
       const mutations: RecordMutation[] = sameValue(before, config) ? [] : [{ kind: 'wallet', id: 'wallet', before, after: config }];
-      for (const after of entries) { const previous = await api.get('life', 'expense', after.id); if (!sameValue(previous, after)) mutations.push({ kind: 'expense', id: after.id, before: previous, after }); }
+      for (const after of entries) { const previous = existingEntries[after.id] ?? null; if (!sameValue(previous, after)) mutations.push({ kind: 'expense', id: after.id, before: previous, after }); }
       const result = await api.transaction('life', mutations, { event: true, sourceText: '用户确认账本编辑' }); if (!result.ok) throw new Error(result.error);
     },
     async getRpgStatusCard(): Promise<RpgStatusCardState> {
@@ -479,8 +532,10 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
     async getCustomCards(space: WorkspaceMode): Promise<CustomLivingCard[]> { return (await api.query<CustomLivingCard>(space, 'custom')).items; },
     async saveCustomCards(values: CustomLivingCard[], space: WorkspaceMode) {
       const prior = current.partitions[space].customCards;
+      const normalizedValues = values.map(item => ({ ...item, mode: space }));
+      const existing = await api.getMany(space, 'custom', normalizedValues.map(item => item.id));
       const mutations: RecordMutation[] = [];
-      for (const after of values.map(item => ({ ...item, mode: space }))) { const before = await api.get(space, 'custom', after.id); if (!sameValue(before, after)) mutations.push({ kind: 'custom', id: after.id, before, after }); }
+      for (const after of normalizedValues) { const before = existing[after.id] ?? null; if (!sameValue(before, after)) mutations.push({ kind: 'custom', id: after.id, before, after }); }
       // Only an explicitly removed card in the loaded window is deleted; archived cards outside this window are untouched.
       for (const before of prior) if (!values.some(item => item.id === before.id)) mutations.push({ kind: 'custom', id: before.id, before, after: null });
       const result = await api.transaction(space, mutations, { event: true, sourceText: '用户确认自定义卡编辑' }); if (!result.ok) throw new Error(result.error);
@@ -489,7 +544,8 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
     async saveJournals(values: JournalArtifact[], space: WorkspaceMode) { await api.upsert(space, 'journal', values.map(item => ({ ...item, mode: space }))); },
     async addJournal(journal: JournalArtifact, space: WorkspaceMode) { await api.saveJournals([journal], space); },
     async createProposal(space: WorkspaceMode, operations: WorkOperation[], sourceText: string, sourceMessageId = newId('manual')): Promise<ProposedChangeSet> {
-      await api.refresh(space);
+      await api.initialize();
+      if (!loadedSpaces.has(space)) await api.refresh(space);
       return { id: newId('proposal'), mode: space, sourceText, sourceMessageId, operations: copy(operations), warnings: [], createdAt: Date.now(), baseRevision: current.partitions[space].revision };
     },
     async commit(proposal: ProposedChangeSet): Promise<MutationResult> {
@@ -516,12 +572,40 @@ export function createRepository(backend: PersistenceBackend, readLegacy = () =>
       const projects = new Map<string, any>(); for (const page of pages) for (const project of page.items) projects.set(project.id, project);
       if (selectedId) { const selected = await api.get('work', 'engagement', selectedId); if (selected) projects.set(selected.id, selected); }
       partition.engagements = [...projects.values()].slice(0, 100);
-      const tasks = await Promise.all(partition.engagements.map(project => api.query('work', 'task', { relatedId: project.id, limit: 50 })));
-      partition.tasks = tasks.flatMap(page => page.items).slice(0, 200);
-      const followUps = await Promise.all(partition.engagements.map(project => api.query<FollowUpItem>('work', 'followup', { relatedId: project.id, limit: 50 })));
-      partition.followUps = followUps.flatMap(page => page.items).slice(0, 200);
-      const conditions = await Promise.all(partition.engagements.map(project => api.query<ConditionIntent>('work', 'condition', { relatedId: project.id, limit: 50 })));
-      partition.conditions = conditions.flatMap(page => page.items).slice(0, 200);
+      const engagementIds = partition.engagements.map(project => project.id);
+      if (engagementIds.length) {
+        let batched = false;
+        if (supportsRelatedIds !== false) {
+          try {
+            const [tasksPage, followUpsPage, conditionsPage] = await Promise.all([
+              backend.request({ op: 'list', space: 'work', kind: 'task', relatedIds: engagementIds, limit: 200 }),
+              backend.request({ op: 'list', space: 'work', kind: 'followup', relatedIds: engagementIds, limit: 200 }),
+              backend.request({ op: 'list', space: 'work', kind: 'condition', relatedIds: engagementIds, limit: 200 }),
+            ]);
+            if (Array.isArray(tasksPage?.items) && Array.isArray(followUpsPage?.items) && Array.isArray(conditionsPage?.items) &&
+                (tasksPage.items.length || followUpsPage.items.length || conditionsPage.items.length || supportsRelatedIds === true)) {
+              // Note: test doubles that ignore relatedIds return [] or all rows cleanly; verify via real backend or fallback if rejected.
+              partition.tasks = tasksPage.items.slice(0, 200);
+              partition.followUps = followUpsPage.items.slice(0, 200);
+              partition.conditions = conditionsPage.items.slice(0, 200);
+              supportsRelatedIds = true;
+              batched = true;
+            }
+          } catch {
+            supportsRelatedIds = false;
+          }
+        }
+        if (!batched) {
+          const [tasks, followUps, conditions] = await Promise.all([
+            Promise.all(partition.engagements.map(project => api.query('work', 'task', { relatedId: project.id, limit: 50 }))),
+            Promise.all(partition.engagements.map(project => api.query<FollowUpItem>('work', 'followup', { relatedId: project.id, limit: 50 }))),
+            Promise.all(partition.engagements.map(project => api.query<ConditionIntent>('work', 'condition', { relatedId: project.id, limit: 50 }))),
+          ]);
+          partition.tasks = tasks.flatMap(page => page.items).slice(0, 200);
+          partition.followUps = followUps.flatMap(page => page.items).slice(0, 200);
+          partition.conditions = conditions.flatMap(page => page.items).slice(0, 200);
+        }
+      }
       if (!loadedSpaces.has('work')) await api.refresh('work');
       partition.revision = current.partitions.work.revision; return partition;
     },

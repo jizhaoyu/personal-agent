@@ -16,20 +16,28 @@ function derive(signals: Record<string, unknown>) {
   return states.deriveCompanionState(signals);
 }
 
-function component() {
+function component(stubHooks = false) {
   const filename = path.join(process.cwd(), 'src/components/Companion.tsx');
   assert.ok(fs.existsSync(filename), 'the original companion component must exist');
   const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, esModuleInterop: true },
     fileName: filename,
   }).outputText;
+  const react = stubHooks
+    ? { ...React, useState: (initial: any) => [typeof initial === 'function' ? initial() : initial, () => {}], useEffect() {}, useRef: (value: any) => ({ current: value }) }
+    : React;
   const module = { exports: {} as any };
   vm.runInNewContext(compiled, {
     module, exports: module.exports,
     require: (dependency: string) => {
-      if (dependency === 'react') return React;
+      if (dependency === 'react') return react;
       if (dependency === '../services/companionState') return states;
-      if (dependency === '../i18n') return require('../src/i18n');
+      if (dependency === '../i18n') {
+        const i18n = require('../src/i18n');
+        return stubHooks
+          ? { ...i18n, useI18n: () => ({ lang: i18n.getLanguage(), isEn: i18n.getLanguage() === 'en', t: i18n.t }) }
+          : i18n;
+      }
       if (dependency.endsWith('.css')) return {};
       return require(dependency);
     },
@@ -100,7 +108,7 @@ test('embedded companion can show a specific operation status without losing the
 test('restore and memory are keyboard native buttons with distinct working callbacks', () => {
   let toggles = 0;
   let memories = 0;
-  const tree = component()({ state: 'idle', mode: 'work', compact: true, onToggle: () => toggles++, onOpenMemory: () => memories++ });
+  const tree = component(true)({ state: 'idle', mode: 'work', compact: true, onToggle: () => toggles++, onOpenMemory: () => memories++ });
   const restore = find(tree, value => value.type === 'button' && /展开/.test(value.props['aria-label'] ?? ''));
   const memory = find(tree, value => value.type === 'button' && /记忆/.test(value.props['aria-label'] ?? ''));
   assert.ok(restore, 'capsule needs an explicitly labelled native restore button');

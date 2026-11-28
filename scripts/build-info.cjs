@@ -6,6 +6,7 @@ const { checkedFile, digest, runtimeInventory } = require('./trial-files.cjs');
 const PRODUCT_VERSION = '5.2.3-trial';
 const CHANNEL = 'internal-trial';
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.css', '.js', '.cjs', '.mjs', '.json']);
+const ASSET_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.svg', '.webp', '.woff', '.woff2', '.ico']);
 function walk(directory, accept, prefix = '') {
   if (!fs.existsSync(directory)) return [];
   return fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'en')).flatMap(entry => {
@@ -17,10 +18,12 @@ function walk(directory, accept, prefix = '') {
 }
 function sourceFingerprint(root) {
   const hash = createHash('sha256');
-  const files = ['package.json', 'package-lock.json', 'index.html', 'vite.config.ts', 'tsconfig.json',
-    'scripts/build-info.cjs', 'scripts/package-trial.cjs', 'scripts/trial-files.cjs'];
-  for (const directory of ['src', 'electron', 'shared']) for (const name of walk(path.join(root, directory), name => SOURCE_EXTENSIONS.has(path.extname(name)) && !/(^|\/)(build-info\.json|\..*|.*(?:credentials|secret|backup).*\.(?:json|jsonl))$/i.test(name))) files.push(`${directory}/${name}`);
-  for (const file of files.sort()) if (fs.existsSync(path.join(root, file))) hash.update(file).update('\0').update(fs.readFileSync(path.join(root, file))).update('\0');
+  const files = new Set(['package.json', 'package-lock.json', 'index.html', 'vite.config.ts', 'tsconfig.json',
+    'tailwind.config.js', 'postcss.config.js',
+    'scripts/build-info.cjs', 'scripts/package-trial.cjs', 'scripts/trial-files.cjs']);
+  for (const directory of ['src', 'electron', 'shared']) for (const name of walk(path.join(root, directory), name => SOURCE_EXTENSIONS.has(path.extname(name)) && !/(^|\/)(build-info\.json|\..*|.*(?:credentials|secret|backup).*\.(?:json|jsonl))$/i.test(name))) files.add(`${directory}/${name}`);
+  for (const name of walk(path.join(root, 'src/assets'), name => ASSET_EXTENSIONS.has(path.extname(name).toLowerCase()))) files.add(`src/assets/${name}`);
+  for (const file of [...files].sort()) if (fs.existsSync(path.join(root, file))) hash.update(file).update('\0').update(fs.readFileSync(path.join(root, file))).update('\0');
   for (const file of runtimeInventory(root)) hash.update(file.source).update('\0').update(file.target).update('\0').update(file.sha256).update('\0');
   return hash.digest('hex');
 }
@@ -92,9 +95,64 @@ function stampDist(root) {
   fs.writeFileSync(path.join(root, 'dist/build-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   return manifest;
 }
+function checkBuild(root) {
+  const sharedPath = path.join(root, 'shared/build-info.json');
+  const distIndex = path.join(root, 'dist/index.html');
+  const distInfoPath = path.join(root, 'dist/build-info.json');
+  const manifestPath = path.join(root, 'dist/build-manifest.json');
+  if (!fs.existsSync(sharedPath) || !fs.existsSync(distIndex) || !fs.existsSync(distInfoPath) || !fs.existsSync(manifestPath)) {
+    throw new Error('构建产物不完整，需要重新构建。');
+  }
+  const info = JSON.parse(fs.readFileSync(sharedPath, 'utf8'));
+  if (JSON.stringify(info) !== JSON.stringify(createBuildInfo(root, { now: info.builtAt }))) {
+    throw new Error('源码与构建标识不一致，需要重新构建。');
+  }
+  if (JSON.stringify(JSON.parse(fs.readFileSync(distInfoPath, 'utf8'))) !== JSON.stringify(info)) {
+    throw new Error('生产目录构建信息不一致，需要重新构建。');
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const files = distFiles(root);
+  if (manifest.buildId !== info.buildId || JSON.stringify(manifest.files.map(row => row.file)) !== JSON.stringify(files)) {
+    throw new Error('生产构建清单不一致，需要重新构建。');
+  }
+  for (const row of manifest.files) {
+    if (digest(checkedFile(root, `dist/${row.file}`)) !== row.sha256) throw new Error('生产资源已变更，需要重新构建。');
+  }
+  if (JSON.stringify(manifest.runtime) !== JSON.stringify(runtimeInventory(root))) {
+    throw new Error('运行依赖清单不一致，需要重新构建。');
+  }
+  return info;
+}
+function resolveOrCreateBuildInfo(root) {
+  const sharedPath = path.join(root, 'shared/build-info.json');
+  if (fs.existsSync(sharedPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(sharedPath, 'utf8'));
+      const candidate = createBuildInfo(root, { now: existing.builtAt });
+      if (JSON.stringify(existing) === JSON.stringify(candidate)) return { info: existing, changed: false };
+    } catch { /* Regenerate when existing build-info is unreadable or invalid */ }
+  }
+  return { info: createBuildInfo(root), changed: true };
+}
 if (require.main === module) {
   const root = path.resolve(__dirname, '..');
-  if (process.argv.includes('--stamp-dist')) { const manifest = stampDist(root); console.log(`Stamped ${manifest.buildId}: ${manifest.files.length} production files`); }
-  else { const info = createBuildInfo(root); prepareDist(root); fs.mkdirSync(path.join(root, 'shared'), { recursive: true }); fs.writeFileSync(path.join(root, 'shared/build-info.json'), JSON.stringify(info, null, 2) + '\n'); console.log(info.buildId); }
+  try {
+    if (process.argv.includes('--check')) {
+      const info = checkBuild(root);
+      console.log(info.buildId);
+    } else if (process.argv.includes('--stamp-dist')) {
+      const manifest = stampDist(root);
+      console.log(`Stamped ${manifest.buildId}: ${manifest.files.length} production files`);
+    } else {
+      const { info, changed } = resolveOrCreateBuildInfo(root);
+      prepareDist(root);
+      fs.mkdirSync(path.join(root, 'shared'), { recursive: true });
+      if (changed) fs.writeFileSync(path.join(root, 'shared/build-info.json'), JSON.stringify(info, null, 2) + '\n');
+      console.log(info.buildId);
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }
-module.exports = { PRODUCT_VERSION, createBuildInfo, sourceFingerprint, distFiles, stampDist, prepareDist };
+module.exports = { PRODUCT_VERSION, createBuildInfo, sourceFingerprint, distFiles, stampDist, prepareDist, checkBuild };

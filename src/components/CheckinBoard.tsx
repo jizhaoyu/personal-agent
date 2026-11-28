@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, Check, Pencil, X } from 'lucide-react';
 import type { CustomLivingCard } from '../types';
 import { Repository } from '../persistence/repository';
 import { TodoService } from '../services/todos';
 import { shanghaiDateKey } from '../services/dates';
-import { useI18n, type I18nKey } from '../i18n';
+import { useI18n } from '../i18n';
 import {
   DEFAULT_CHECKIN_REMINDER_TIME,
   MAX_ACTIVE_CHECKINS,
@@ -37,15 +37,6 @@ let sessionCreatorPreference: boolean | null = null;
 
 export function CheckinBoard({ onCompanionToast }: Props) {
   const { lang, t } = useI18n();
-  const tr = (key: string, fallback: { zh: string; en: string }, params?: Record<string, string | number>): string => {
-    const resolved = t(key as I18nKey, params);
-    if (resolved !== key) return resolved;
-    const tpl = lang === 'en' ? fallback.en : fallback.zh;
-    if (!params) return tpl;
-    return tpl.replace(/\{([A-Za-z0-9_]+)\}/g, (_, token) =>
-      Object.prototype.hasOwnProperty.call(params, token) ? String(params[token]) : `{${token}}`,
-    );
-  };
 
   const [cards, setCards] = useState<CustomLivingCard[]>(() => Repository.getCurrent().partitions.life.customCards);
   const [creatorOpen, setCreatorOpen] = useState(
@@ -93,11 +84,30 @@ export function CheckinBoard({ onCompanionToast }: Props) {
       if (mountedRef.current) setCards(list);
     }).catch(() => syncFromStore());
     const unsubscribe = Repository.subscribe(syncFromStore);
-    const timer = setInterval(() => setNow(Date.now()), 30000);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const syncTimer = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden === true;
+      if (hidden) {
+        if (timer !== null) { clearInterval(timer); timer = null; }
+      } else if (timer === null) {
+        timer = setInterval(() => setNow(Date.now()), 30000);
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) setNow(Date.now());
+      syncTimer();
+    };
+    syncTimer();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     return () => {
       mountedRef.current = false;
       unsubscribe();
-      clearInterval(timer);
+      if (timer !== null) clearInterval(timer);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, []);
 
@@ -160,9 +170,9 @@ export function CheckinBoard({ onCompanionToast }: Props) {
     });
   }
 
-  const { active, completed, archived } = partitionCheckinCards(cards);
+  const { active, completed, archived } = useMemo(() => partitionCheckinCards(cards), [cards]);
   const activeCount = active.length;
-  const checkedTodayCount = active.filter(card => hasCheckedToday(card, now)).length;
+  const checkedTodayCount = useMemo(() => active.filter(card => hasCheckedToday(card, now)).length, [active, now]);
   const slotsFull = activeCount >= MAX_ACTIVE_CHECKINS;
   const isEmptyBoard = activeCount === 0 && completed.length === 0;
   const showCreator = isEmptyBoard || creatorOpen;
@@ -321,10 +331,10 @@ export function CheckinBoard({ onCompanionToast }: Props) {
       <div
         className="checkin-delete-confirm"
         role="group"
-        aria-label={tr('checkin.deleteConfirmAria', { zh: '确认删除打卡', en: 'Confirm deleting check-in' })}
+        aria-label={t('checkin.deleteConfirmAria')}
       >
         <span className="checkin-delete-confirm-text">
-          {tr('checkin.deleteConfirmPrompt', { zh: '确认删除「{title}」？', en: 'Delete "{title}"?' }, { title: card.title })}
+          {t('checkin.deleteConfirmPrompt', { title: card.title })}
         </span>
         <div className="checkin-delete-confirm-btns">
           <button

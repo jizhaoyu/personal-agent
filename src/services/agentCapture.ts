@@ -22,7 +22,7 @@ export async function capturePersonalText(input:AgentCaptureInput,modelEnabled:b
   const message=!result.silent&&!result.needsChoice
     ? result.needsReview?'原文已记下，重要业务变更仍待核对。'
       : result.created.length?`已记下 ${result.created.length} 件事。${result.created.some(t=>!t.dueAt)?'未设提醒的事项，时间可以以后再补。':''}`
-        : result.changed.length?'已更新对应事项。':'已记下。'
+        : result.changed.length?'已更新对应事项。':(result.reply||'已记下。')
     : result.silent?undefined:result.message;
   return {...result,message,created,allCreated:result.created,needsTime:created?.needsTime?created:undefined,
     handled:result.handled&&!result.needsReview};

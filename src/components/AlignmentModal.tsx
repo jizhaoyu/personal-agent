@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { X, Copy, Download, Share2, ShieldCheck } from 'lucide-react';
 import type { Engagement, ProjectTaskItem } from '../types';
 import { createAlignmentDraft, alignmentText, inspectAlignmentBoundary } from '../services/aiService';
 import { formatBudgetAmount, useI18n } from '../i18n';
+import { renderAlignmentCardPng } from './AlignmentCanvas';
+import { useModalFocus } from './useModalFocus';
 
 export function AlignmentModal({ engagement, tasks, onClose, onNotice }: { engagement: Engagement; tasks: ProjectTaskItem[]; onClose(): void; onNotice(message: string): void }) {
   const { lang, t } = useI18n();
@@ -13,23 +15,15 @@ export function AlignmentModal({ engagement, tasks, onClose, onNotice }: { engag
   const [busy, setBusy] = useState(false);
   const [showCopyFallback, setShowCopyFallback] = useState(false);
   const preview = useRef<HTMLDivElement>(null);
+  const sheetRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const copyFallbackRef = useRef<HTMLTextAreaElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
 
-  useEffect(() => {
-    headingRef.current?.focus();
-    if (typeof window === 'undefined') return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  useModalFocus({
+    containerRef: sheetRef,
+    initialFocusRef: headingRef,
+    onClose,
+  });
 
   const projectTasks = tasks.filter(item => item.engagementId === engagement.id);
   const pendingTasks = projectTasks.filter(item => !item.done);
@@ -38,12 +32,14 @@ export function AlignmentModal({ engagement, tasks, onClose, onNotice }: { engag
   const boundary = typeof inspectAlignmentBoundary === 'function'
     ? inspectAlignmentBoundary(engagement, tasks, selected, includeBudget, lang)
     : {
-        allowedFields: lang === 'en'
-          ? [`Client & project (${engagement.clientName} · ${engagement.title})`, 'Shareable summary (edited & reviewed by sender)']
-          : [`客户与项目名称（${engagement.clientName} · ${engagement.title}）`, '外发摘要（经发送者编辑审阅）'],
-        withheldFields: lang === 'en'
-          ? ['Internal notes (isolated by default)', 'Raw transcripts & Life space data (never shared)']
-          : ['内部备注（默认隔离不外发）', '原始沟通全文与生活空间资料（零外发）'],
+        allowedFields: [
+          t('alignment.fallbackAllowedClientProject', { client: engagement.clientName, title: engagement.title }),
+          t('alignment.fallbackAllowedSummary'),
+        ],
+        withheldFields: [
+          t('alignment.fallbackWithheldInternal'),
+          t('alignment.fallbackWithheldRaw'),
+        ],
         internalNotesWithheld: Boolean((engagement.internalContext || '').trim()),
         internalNotesChars: (engagement.internalContext || '').trim().length,
         unselectedTaskCount: Math.max(0, projectTasks.length - selected.length),
@@ -61,9 +57,12 @@ export function AlignmentModal({ engagement, tasks, onClose, onNotice }: { engag
 
   async function renderPngDataUrl(): Promise<string> {
     if (!preview.current) throw new Error('Preview unavailable');
-    const { default: html2canvas } = await import('html2canvas');
-    const canvas = await html2canvas(preview.current, { scale: 2, backgroundColor: '#fffefa' });
-    return canvas.toDataURL('image/png');
+    return renderAlignmentCardPng({
+      brandSub: t('alignment.paperBrandSub'),
+      bodyText: formattedNotes,
+      footerText: t('alignment.paperFooter'),
+      sourceElement: preview.current,
+    });
   }
 
   async function copyNotes() {
@@ -143,7 +142,7 @@ export function AlignmentModal({ engagement, tasks, onClose, onNotice }: { engag
   }
 
   return <div className="modal-shade" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
-    <section className="alignment-sheet sheet-shell" role="dialog" aria-modal="true" aria-labelledby="alignment-title">
+    <section ref={sheetRef} className="alignment-sheet sheet-shell" role="dialog" aria-modal="true" aria-labelledby="alignment-title">
       <header className="sheet-header">
         <div>
           <span className="eyebrow">{t('alignment.eyebrow')}</span>

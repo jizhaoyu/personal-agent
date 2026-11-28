@@ -12,7 +12,7 @@ export interface PersistenceBackend { request(command: any): Promise<any> }
 type Meta = { ready: boolean; settings: any; mode: WorkspaceMode; revisions: { life: number; work: number }; snapshotRevision: number; stats: any; fingerprint?: string };
 const DB_NAME = 'looma-local-v4';
 const MIN = -Number.MAX_VALUE, MAX = Number.MAX_VALUE;
-const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
+const clone = <T,>(value: T): T => (typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(value) : JSON.parse(JSON.stringify(value)));
 const key = (space: string, kind: string, id: string) => [space, kind, id];
 const encoded = (value: unknown) => JSON.stringify(value);
 const normalized = (value: string) => value.normalize('NFKC').toLowerCase().trim();
@@ -150,20 +150,28 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
     const { space, kind } = command; assertSpace(space); ensureKind(kind);
     const limit = Math.min(200, Math.max(1, Math.floor(command.limit || 50)));
     const store = tx.objectStore('records');
-    for (const field of ['ids', 'names']) if (command[field] !== undefined && (!Array.isArray(command[field]) || command[field].length > 200 || !command[field].every(value => typeof value === 'string'))) throw new Error('精确查询最多200个ID或名称。');
+    for (const field of ['ids', 'names', 'relatedIds']) if (command[field] !== undefined && (!Array.isArray(command[field]) || command[field].length > 200 || !command[field].every(value => typeof value === 'string'))) throw new Error('精确查询最多200个ID或名称。');
     if (command.query !== undefined && (typeof command.query !== 'string' || command.query.length > 1000)) throw new Error('搜索文本无效。');
     const terms: string[] = searchTerms(command.query || '');
-    if (terms.some(term => [...term].length === 1) && !command.ids?.length && !command.names?.length && !command.relatedId) throw new Error('单字搜索请先限定人物、项目或来源。');
+    if (terms.some(term => [...term].length === 1) && !command.ids?.length && !command.names?.length && !command.relatedId && !command.relatedIds?.length) throw new Error('单字搜索请先限定人物、项目或来源。');
     if (command.dueOnly !== undefined && (typeof command.dueOnly !== 'boolean' || !['task', 'followup'].includes(kind))) throw new Error('到期筛选仅支持待办和自设回访。');
     const followupDue = command.dueOnly && kind === 'followup';
     const page = rangeFor(space, kind, followupDue ? undefined : command.cursor);
+    const hasRelatedFilter = Boolean(command.relatedId || command.relatedIds?.length);
+    const relatedSet = command.relatedIds?.length ? new Set<string>(command.relatedIds) : null;
+    const hasQueryTerms = terms.length > 0;
     const matches = (row: any) => {
       if (!row || !page.includes([space, kind, row.at, row.id])) return false;
       if (followupDue && (row.data.status !== 'open' || !row.data.reviewAt || Date.parse(row.data.reviewAt) > Date.now())) return false;
       if (command.dueOnly && !followupDue && (row.data.done || !row.data.dueAt || Date.parse(row.data.dueAt) > Date.now())) return false;
       if (command.ids && !command.ids.includes(row.id)) return false;
-      if (command.relatedId && !relations(row.data).includes(command.relatedId)) return false;
+      if (hasRelatedFilter) {
+        const rels = relations(row.data);
+        if (command.relatedId && !rels.includes(command.relatedId)) return false;
+        if (relatedSet && !rels.some(id => relatedSet.has(id))) return false;
+      }
       if (command.names && !command.names.some(value => row.nameKeys.includes(encoded([space, kind, normalized(value)])))) return false;
+      if (!hasQueryTerms) return true;
       const text = recordText(kind, row.data), indexedTerms = searchTerms(text);
       return terms.every(term => [...term].length === 1 ? normalized(text).includes(term) : indexedTerms.includes(term));
     };
@@ -179,10 +187,17 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
     } else if (command.ids) {
       rows = (await Promise.all(command.ids.map(id => wrap<any>(store.get(key(space, kind, id)))))).filter(matches);
       rows.sort((a, b) => b.at - a.at || (a.id === b.id ? 0 : a.id < b.id ? 1 : -1));
-    } else if (command.query || command.relatedId || command.names) {
+    } else if (command.query || command.relatedId || command.relatedIds || command.names) {
       if (command.query && !terms.length) return { items: [], nextCursor: null };
+      if ((command.names && !command.names.length) || (command.relatedIds && !command.relatedIds.length)) return { items: [], nextCursor: null };
       const position = command.cursor ? JSON.parse(command.cursor) : null;
-      const channels = command.names ? command.names.map(value => `@name:${normalized(value)}`) : command.relatedId ? [`@related:${command.relatedId}`] : [terms.find(term => [...term].length >= 2)];
+      const channels = command.names
+        ? command.names.map(value => `@name:${normalized(value)}`)
+        : command.relatedIds
+          ? command.relatedIds.map((id: string) => `@related:${id}`)
+          : command.relatedId
+            ? [`@related:${command.relatedId}`]
+            : [terms.find(term => [...term].length >= 2)];
       const outputs = await Promise.all(channels.map(channel => new Promise<any[]>((resolve, reject) => {
         const output: any[] = [];
         const range = IDBKeyRange.bound([space, kind, channel, MIN, ''], [space, kind, channel, position?.at ?? MAX, position?.id ?? '\uffff'], false, !!position);
@@ -200,17 +215,14 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
     } else rows = await collect(store.index('byTime'), page, limit + 1, 'prev', matches);
     const hasMore = rows.length > limit;
     rows = rows.slice(0, limit);
-    return { items: rows.map(row => row.data), nextCursor: hasMore ? encoded({ at: rows.at(-1).at, id: rows.at(-1).id, ...(followupDue ? { reviewAt: rows.at(-1).workSort } : {}) }) : null };
+    const lastRow = rows.length ? rows[rows.length - 1] : undefined;
+    return { items: rows.map(row => row.data), nextCursor: hasMore && lastRow ? encoded({ at: lastRow.at, id: lastRow.id, ...(followupDue ? { reviewAt: lastRow.workSort } : {}) }) : null };
   }
   async function statistics(tx: IDBTransaction, meta: Meta, space: WorkspaceMode) {
     // Due status changes as the clock advances, so derive it from the indexed task collection only.
-    let dueTasks = 0;
-    if (space === 'work') await new Promise<void>((resolve, reject) => {
-      const request = tx.objectStore('records').index('byKind').openCursor(IDBKeyRange.only([space, 'task']));
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => { const cursor = request.result; if (!cursor) { resolve(); return; } const task = cursor.value.data;
-        if (!task.done && task.dueAt && Date.parse(task.dueAt) <= Date.now()) dueTasks++; cursor.continue(); };
-    });
+    const dueTasks = space === 'work'
+      ? await wrap<number>(tx.objectStore('records').index('byWorkTime').count(IDBKeyRange.bound([space, 'task', MIN, ''], [space, 'task', Date.now(), '\uffff'])))
+      : 0;
     const dueFollowUps = space === 'work' ? (await Promise.all(['waiting', 'question'].map(bucket => wrap<number>(tx.objectStore('records').index('byWorkSort')
       .count(IDBKeyRange.bound([space, bucket, MIN, ''], [space, bucket, Date.now(), '\uffff'])))))).reduce((sum, count) => sum + count, 0) : 0;
     return { space, ...clone(meta.stats[space]), dueTasks, dueFollowUps, storageBytesEstimated: true, backend: 'indexeddb' };
@@ -235,14 +247,24 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
     const db = await database();
     // Hash before opening the IDB transaction: crypto awaits must not let it auto-close.
     const signature = ['transaction', 'commitCapture'].includes(command?.op) ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(stableJson(command))))).map(n => n.toString(16).padStart(2, '0')).join('') : '';
-    const writes = ['migrate', 'transaction', 'undo', 'restore', 'settings', 'mode', 'rebuildIndexes', 'saveDraft', 'commitCapture'].includes(command?.op);
-    const tx = db.transaction(allStores, writes ? 'readwrite' : 'readonly');
+    const op = command?.op;
+    const writes = ['migrate', 'transaction', 'undo', 'restore', 'settings', 'mode', 'rebuildIndexes', 'saveDraft', 'commitCapture'].includes(op);
+    const txStores = op === 'init' || op === 'settings' || op === 'mode'
+      ? ['meta']
+      : op === 'get' || op === 'getMany' || op === 'workHome' || op === 'stats' || op === 'bootstrap'
+        ? ['records', 'meta']
+        : op === 'list'
+          ? (command?.query || command?.names || command?.relatedId || command?.relatedIds ? ['records', 'terms', 'meta'] : ['records', 'meta'])
+          : op === 'exportPage' || op === 'exportSnapshot'
+            ? ['records', 'meta', 'processed']
+            : allStores;
+    const tx = db.transaction(txStores, writes ? 'readwrite' : 'readonly');
     const done = completed(tx);
     try {
       let meta = await readMeta(tx); let result: any;
-      if (['saveDraft', 'commitCapture', 'workHome'].includes(command?.op) && command.space !== 'work') throw new Error('收尾操作仅属于工作空间。');
-      switch (command?.op) {
-        case 'init': result = { ready: meta.ready, mode: meta.mode, settings: meta.settings }; break;
+      if (['saveDraft', 'commitCapture', 'workHome'].includes(op) && command.space !== 'work') throw new Error('收尾操作仅属于工作空间。');
+      switch (op) {
+        case 'init': result = { ready: meta.ready, mode: meta.mode, settings: meta.settings, revisions: meta.revisions }; break;
         case 'migrate': {
           if (meta.ready) { result = { ok: true, already: true }; break; }
           const flat = flattenV3(command.snapshot);
@@ -260,6 +282,17 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
         }
         case 'list': result = await list(tx, command); break;
         case 'get': assertSpace(command.space); ensureKind(command.kind); result = (await wrap<any>(tx.objectStore('records').get(key(command.space, command.kind, command.id))))?.data || null; break;
+        case 'getMany': {
+          assertSpace(command.space); ensureKind(command.kind);
+          if (!Array.isArray(command.ids) || command.ids.length > 500 || !command.ids.every((x: any) => typeof x === 'string')) throw new Error('批量读取标识无效。');
+          const store = tx.objectStore('records');
+          const uniqueIds = [...new Set<string>(command.ids)];
+          const rows = await Promise.all(uniqueIds.map(id => wrap<any>(store.get(key(command.space, command.kind, id)))));
+          const items: Record<string, any> = Object.fromEntries(command.ids.map((id: string) => [id, null]));
+          uniqueIds.forEach((id, idx) => { items[id] = rows[idx]?.data || null; });
+          result = { ok: true, items };
+          break;
+        }
         case 'saveDraft': {
           if (Object.keys(command).some(k => !['op', 'space', 'draft'].includes(k)) || !validateRecord('work', 'capture_draft', command.draft)) throw new Error('工作草稿格式无效。');
           const draft = command.draft;
@@ -345,7 +378,8 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
             do {
               const events = await collect(tx.objectStore('records').index('byTime'), rangeFor(command.space, 'event', cursor), 200);
               for (const row of events) { const data = redactEvent(row.data, command.redactSourceIds, retired); if (data) await writeRow(tx, { ...row, data }, row.data, meta); }
-              cursor = events.length === 200 ? JSON.stringify({ at: events.at(-1).at, id: events.at(-1).id }) : undefined;
+              const lastEvent = events.length === 200 ? events[events.length - 1] : undefined;
+              cursor = lastEvent ? JSON.stringify({ at: lastEvent.at, id: lastEvent.id }) : undefined;
             } while (cursor);
           }
           if (command.space === 'work') {
@@ -406,7 +440,8 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
             do {
               const rows = await collect(tx.objectStore('records').index('byTime'), rangeFor(command.space, kind, cursor), 200);
               for (const row of rows) { await writeRow(tx, row, row.data, meta); count++; }
-              cursor = rows.length === 200 ? JSON.stringify({ at: rows.at(-1).at, id: rows.at(-1).id }) : undefined;
+              const lastRow = rows.length === 200 ? rows[rows.length - 1] : undefined;
+              cursor = lastRow ? JSON.stringify({ at: lastRow.at, id: lastRow.id }) : undefined;
             } while (cursor);
           }
           result = { ok: true, records: count }; break;
@@ -416,15 +451,17 @@ export function createIndexedDbBackend(name = DB_NAME): PersistenceBackend {
           if (cursor?.phase === 'applied') {
             const rows = await collect(tx.objectStore('processed'), cursor.key ? IDBKeyRange.lowerBound(cursor.key, true) : undefined, limit + 1, 'next');
             const more = rows.length > limit; if (more) rows.pop();
-            result = { records: [], applied: rows.map(normalizeApplied), nextCursor: more ? encoded({ phase: 'applied', key: [rows.at(-1).space, rows.at(-1).id] }) : null,
+            const lastMark = rows.length ? rows[rows.length - 1] : undefined;
+            result = { records: [], applied: rows.map(normalizeApplied), nextCursor: more && lastMark ? encoded({ phase: 'applied', key: [lastMark.space, lastMark.id] }) : null,
               settings: meta.settings, mode: meta.mode, revisions: meta.revisions, snapshotRevision: meta.snapshotRevision }; break;
           }
           const previous = Array.isArray(cursor) ? cursor : cursor?.key;
           const rows = await collect(tx.objectStore('records'), previous ? IDBKeyRange.lowerBound(previous, true) : undefined, limit + 1, 'next');
           const hasMore = rows.length > limit; const page = hasMore ? rows.slice(0, -1) : rows;
+          const lastPage = page.length ? page[page.length - 1] : undefined;
           const hasMarks = !hasMore && (await wrap(tx.objectStore('processed').count())) > 0;
           result = { records: page.map(({ space, kind, id, data, at }) => ({ space, kind, id, data, at })),
-            applied: [], nextCursor: hasMore ? encoded({ key: key(page.at(-1).space, page.at(-1).kind, page.at(-1).id) }) : hasMarks ? encoded({ phase: 'applied' }) : null,
+            applied: [], nextCursor: hasMore && lastPage ? encoded({ key: key(lastPage.space, lastPage.kind, lastPage.id) }) : hasMarks ? encoded({ phase: 'applied' }) : null,
             settings: meta.settings, mode: meta.mode, revisions: meta.revisions, snapshotRevision: meta.snapshotRevision }; break;
         }
         case 'exportSnapshot': {

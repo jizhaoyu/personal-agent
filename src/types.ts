@@ -159,15 +159,6 @@ export interface CustomLivingCard {
   createdAt?: number;
 }
 
-export type GomokuPiece = 'black' | 'white' | null;
-
-export interface GomokuState {
-  board: GomokuPiece[][];
-  currentTurn: 'black' | 'white';
-  winner: 'black' | 'white' | 'draw' | null;
-  history: [number, number][];
-}
-
 export type AppLanguage = 'zh-CN' | 'en';
 
 export interface AppSettings {

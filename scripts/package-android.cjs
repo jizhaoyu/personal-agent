@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -79,10 +80,25 @@ function ensureSigningKeystore({
   return { keystorePath, fingerprintPath, keystorePass, keyAlias, certSha256 };
 }
 
+function resolveAndroidSdkRoot(explicitRoot) {
+  const candidates = [
+    explicitRoot,
+    process.env.ANDROID_HOME,
+    process.env.ANDROID_SDK_ROOT,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk') : null,
+    path.join(os.homedir(), 'Android', 'Sdk'),
+    'D:\\DevEnv\\apps\\android-sdk',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error('未找到 Android SDK 目录，请设置 ANDROID_HOME 或 ANDROID_SDK_ROOT。');
+}
+
 function packageAndroidApk(options = {}) {
   const rootDir = options.rootDir || path.resolve(__dirname, '..');
   const isWin = process.platform === 'win32';
-  const sdkRoot = options.sdkRoot || process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || 'D:\\DevEnv\\apps\\android-sdk';
+  const sdkRoot = resolveAndroidSdkRoot(options.sdkRoot);
   const aapt2Name = isWin ? 'aapt2.exe' : 'aapt2';
   const d8Name = isWin ? 'd8.bat' : 'd8';
   const zipalignName = isWin ? 'zipalign.exe' : 'zipalign';

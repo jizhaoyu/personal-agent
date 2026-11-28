@@ -38,6 +38,7 @@ declare global {
       readClipboard?(): Promise<string>;
       setContentProtection?(value: boolean): Promise<boolean>;
       isContentProtected?(): Promise<boolean>;
+      syncMemoryAuthorization?(enabled: boolean): void;
     };
   }
   interface ModelConnectionStatus { configured: boolean; persistent: boolean; enabled: boolean; apiBaseUrl: string; modelName: string }

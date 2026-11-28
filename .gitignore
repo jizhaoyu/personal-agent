@@ -8,6 +8,7 @@ dist/
 dist-ssr/
 release/
 out/
+*.tsbuildinfo
 output/playwright/
 output/trial/
 # Local reports, packaged apps, databases and temporary compilation snapshots

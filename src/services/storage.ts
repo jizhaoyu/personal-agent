@@ -15,7 +15,7 @@ export const DEFAULT_SETTINGS: PublicAppSettings = {
 };
 const stages = ['初步接触', '需求确认', '方案报价', '商务谈判', '赢单成交'];
 const listeners = new Set<() => void>();
-const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+const copy = <T>(value: T): T => (typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(value) : JSON.parse(JSON.stringify(value)));
 const isRecord = (x: unknown): x is Record<string, any> => !!x && typeof x === 'object' && !Array.isArray(x);
 const str = (x: unknown) => typeof x === 'string';
 const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x);

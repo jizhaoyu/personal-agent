@@ -32,6 +32,11 @@
   --danger-ink: #A1382A;
   --danger-soft: #FDF2EF;
   --danger-line: #EFC6BC;
+  --on-accent: #FFFCF6;
+  --positive-ink: #2B6B43;
+  --positive-hover: #215936;
+  --positive-soft: #EDF5EE;
+  --positive-line: #B7D3BF;
   --scrim: rgba(28, 42, 34, 0.42);
 
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
@@ -331,7 +336,7 @@ button, a, input, select, textarea, summary {
   height: 7px;
   border-radius: 999px;
   background: var(--amber-ink);
-  box-shadow: 0 0 0 1.5px var(--bg-canvas);
+  box-shadow: 0 0 0 1.5px var(--surface-card);
 }
 
 .settings-tab-dot {
@@ -810,31 +815,6 @@ details p {
 .sheet-header .icon-btn:hover {
   background: var(--surface-hover);
   color: var(--ink-primary);
-}
-
-.header-settings-btn {
-  position: relative;
-}
-
-.update-dot {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--amber-ink);
-  box-shadow: 0 0 0 1.5px var(--bg-canvas);
-}
-
-.settings-tab-dot {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--amber-ink);
-  margin-left: 5px;
-  vertical-align: middle;
 }
 
 .sheet-body {

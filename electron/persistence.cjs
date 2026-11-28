@@ -29,6 +29,8 @@ function schema(db) {
     CREATE INDEX IF NOT EXISTS records_title ON records(space,kind,json_extract(data,'$.title'));
     CREATE INDEX IF NOT EXISTS records_name ON records(space,kind,json_extract(data,'$.name'));
     CREATE INDEX IF NOT EXISTS records_subject ON records(space,kind,json_extract(data,'$.subject'));
+    CREATE INDEX IF NOT EXISTS records_actionTitle ON records(space,kind,json_extract(data,'$.actionTitle'));
+    CREATE INDEX IF NOT EXISTS records_open_tasks ON records(space,kind) WHERE kind='task' AND json_extract(data,'$.done')=0;
     CREATE TABLE IF NOT EXISTS search_terms (
       space TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, term TEXT NOT NULL,
       PRIMARY KEY(space,kind,id,term),
@@ -54,11 +56,25 @@ function schema(db) {
     ) WITHOUT ROWID;
   `);
 }
+const stmtCache = new WeakMap();
+function stmt(target, sql) {
+  let cache = stmtCache.get(target);
+  if (!cache) {
+    cache = new Map();
+    stmtCache.set(target, cache);
+  }
+  let prepared = cache.get(sql);
+  if (!prepared) {
+    prepared = target.prepare(sql);
+    cache.set(sql, prepared);
+  }
+  return prepared;
+}
 const readMeta = (db, key, fallback) => {
-  const row = db.prepare('SELECT value FROM meta WHERE key=?').get(key);
+  const row = stmt(db, 'SELECT value FROM meta WHERE key=?').get(key);
   return row ? JSON.parse(row.value) : fallback;
 };
-const writeMeta = (db, key, value) => db.prepare('INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value));
+const writeMeta = (db, key, value) => stmt(db, 'INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value));
 const fromRow = row => row ? ({ space: row.space, kind: row.kind, id: row.id, at: row.at, data: JSON.parse(row.data) }) : null;
 
 async function createPersistence({ filePath }) {
@@ -74,6 +90,8 @@ async function createPersistence({ filePath }) {
   try {
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = FULL');
+    db.pragma('busy_timeout = 5000');
+    db.pragma('temp_store = MEMORY');
     schema(db);
   } catch (error) { db.close(); throw error; }
   let closed = false;
@@ -81,7 +99,7 @@ async function createPersistence({ filePath }) {
   function invalidateArtifacts(projectIds, reason, excludeIds = new Set(), now = Date.now()) {
     for (const projectId of projectIds) {
       if (!get('work', 'engagement', projectId)) continue;
-      const rows = db.prepare(`SELECT r.* FROM records r JOIN relations rel ON rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id
+      const rows = stmt(db, `SELECT r.* FROM records r JOIN relations rel ON rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id
         WHERE r.space='work' AND r.kind='artifact' AND rel.related_id=?`).all(projectId);
       for (const row of rows) {
         if (excludeIds.has(row.id)) continue;
@@ -95,7 +113,7 @@ async function createPersistence({ filePath }) {
   function redactedProjectIds(redactSourceIds = [], retiredMemoryIds = []) {
     const ids = new Set();
     const collectBySource = srcId => {
-      const linked = db.prepare(`SELECT r.data FROM records r JOIN relations rel ON rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id
+      const linked = stmt(db, `SELECT r.data FROM records r JOIN relations rel ON rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id
         WHERE r.space='work' AND rel.related_id=?`).all(srcId);
       for (const row of linked) {
         const data = JSON.parse(row.data);
@@ -112,39 +130,53 @@ async function createPersistence({ filePath }) {
     return ids;
   }
   const get = (space, kind, id) => {
-    const row = db.prepare('SELECT data FROM records WHERE space=? AND kind=? AND id=?').get(space, kind, id);
+    const row = stmt(db, 'SELECT data FROM records WHERE space=? AND kind=? AND id=?').get(space, kind, id);
     return row ? JSON.parse(row.data) : null;
   };
+  function getMany(space, kind, ids) {
+    if (!RECORD_KINDS.includes(kind)) throw new Error('记录类型无效。');
+    if (!Array.isArray(ids) || ids.length > 500 || !ids.every(x => typeof x === 'string')) throw new Error('批量读取标识无效。');
+    const items = Object.fromEntries(ids.map(id => [id, null]));
+    const uniqueIds = [...new Set(ids)];
+    for (let i = 0; i < uniqueIds.length; i += 200) {
+      const chunk = uniqueIds.slice(i, i + 200);
+      if (!chunk.length) continue;
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = stmt(db, `SELECT id,data FROM records WHERE space=? AND kind=? AND id IN (${placeholders})`).all(space, kind, ...chunk);
+      for (const row of rows) items[row.id] = JSON.parse(row.data);
+    }
+    return { ok: true, items };
+  }
   function envelope(row) {
     return row && Object.keys(row).every(k => ['space', 'kind', 'id', 'data', 'at'].includes(k)) &&
       SPACES.includes(row.space) && RECORD_KINDS.includes(row.kind) && typeof row.id === 'string' && !!row.id && Number.isFinite(row.at) &&
       validateRecord(row.space, row.kind, row.data) && (['wallet', 'rpg'].includes(row.kind) ? row.id === row.kind : row.data.id === row.id);
   }
   function put(target, row) {
-    const existing = target.prepare('SELECT rid FROM records WHERE space=? AND kind=? AND id=?').get(row.space, row.kind, row.id);
+    const existing = stmt(target, 'SELECT rid FROM records WHERE space=? AND kind=? AND id=?').get(row.space, row.kind, row.id);
     if (existing) {
-      target.prepare('DELETE FROM record_fts WHERE rowid=?').run(existing.rid);
-      target.prepare('DELETE FROM search_terms WHERE space=? AND kind=? AND id=?').run(row.space, row.kind, row.id);
-      target.prepare('DELETE FROM relations WHERE space=? AND kind=? AND id=?').run(row.space, row.kind, row.id);
+      stmt(target, 'DELETE FROM record_fts WHERE rowid=?').run(existing.rid);
+      stmt(target, 'DELETE FROM search_terms WHERE space=? AND kind=? AND id=?').run(row.space, row.kind, row.id);
+      stmt(target, 'DELETE FROM relations WHERE space=? AND kind=? AND id=?').run(row.space, row.kind, row.id);
     }
-    target.prepare(`INSERT INTO records(space,kind,id,at,data) VALUES (?,?,?,?,?)
+    stmt(target, `INSERT INTO records(space,kind,id,at,data) VALUES (?,?,?,?,?)
       ON CONFLICT(space,kind,id) DO UPDATE SET at=excluded.at,data=excluded.data`).run(row.space, row.kind, row.id, row.at, JSON.stringify(row.data));
-    const rid = existing?.rid || target.prepare('SELECT rid FROM records WHERE space=? AND kind=? AND id=?').get(row.space, row.kind, row.id).rid;
+    const rid = existing?.rid || stmt(target, 'SELECT rid FROM records WHERE space=? AND kind=? AND id=?').get(row.space, row.kind, row.id).rid;
     const text = recordText(row.kind, row.data);
-    target.prepare('INSERT INTO record_fts(rowid,text) VALUES (?,?)').run(rid, text);
-    const termStatement = target.prepare('INSERT OR IGNORE INTO search_terms(space,kind,id,term) VALUES (?,?,?,?)');
+    stmt(target, 'INSERT INTO record_fts(rowid,text) VALUES (?,?)').run(rid, text);
+    const termStatement = stmt(target, 'INSERT OR IGNORE INTO search_terms(space,kind,id,term) VALUES (?,?,?,?)');
     for (const term of searchTerms(text)) termStatement.run(row.space, row.kind, row.id, term);
     const refs = [row.data.engagementId, row.data.followUpId, row.data.projectId, row.data.conditionId, row.data.sourceMessageId, row.data.eventId, ...(row.data.sourceIds || []), ...(row.data.engagementIds || []), ...(row.data.taskIds || []), ...(row.data.followUpIds || []), ...(row.data.conditionIds || [])].filter(v => typeof v === 'string' && v);
-    const referenceStatement = target.prepare('INSERT OR IGNORE INTO relations(space,kind,id,related_id) VALUES (?,?,?,?)');
+    const referenceStatement = stmt(target, 'INSERT OR IGNORE INTO relations(space,kind,id,related_id) VALUES (?,?,?,?)');
     for (const ref of new Set(refs)) referenceStatement.run(row.space, row.kind, row.id, ref);
-    target.prepare('DELETE FROM work_index WHERE space=? AND kind=? AND id=?').run(row.space, row.kind, row.id);
+    stmt(target, 'DELETE FROM work_index WHERE space=? AND kind=? AND id=?').run(row.space, row.kind, row.id);
     const entry = row.space === 'work' ? workIndex(row.kind, row.data) : null;
-    if (entry) target.prepare('INSERT INTO work_index(space,kind,id,bucket,time,sort) VALUES (?,?,?,?,?,?)').run(row.space, row.kind, row.id, entry.bucket, entry.time, entry.sort);
+    if (entry) stmt(target, 'INSERT INTO work_index(space,kind,id,bucket,time,sort) VALUES (?,?,?,?,?,?)').run(row.space, row.kind, row.id, entry.bucket, entry.time, entry.sort);
   }
   function remove(target, space, kind, id) {
-    const row = target.prepare('SELECT rid FROM records WHERE space=? AND kind=? AND id=?').get(space, kind, id);
-    if (row) target.prepare('DELETE FROM record_fts WHERE rowid=?').run(row.rid);
-    target.prepare('DELETE FROM records WHERE space=? AND kind=? AND id=?').run(space, kind, id);
+    const row = stmt(target, 'SELECT rid FROM records WHERE space=? AND kind=? AND id=?').get(space, kind, id);
+    if (row) stmt(target, 'DELETE FROM record_fts WHERE rowid=?').run(row.rid);
+    stmt(target, 'DELETE FROM records WHERE space=? AND kind=? AND id=?').run(space, kind, id);
   }
   function metadata(target = db) {
     return { settings: readMeta(target, 'settings', { ...DEFAULT_PUBLIC_SETTINGS }), mode: readMeta(target, 'mode', 'work'),
@@ -157,14 +189,46 @@ async function createPersistence({ filePath }) {
     writeMeta(db, 'ready', true);
   }
   function validateLinks(target) {
-    const invalid = target.prepare(`SELECT t.id FROM records t WHERE t.kind IN ('task','followup','condition') AND
+    const invalid = stmt(target, `SELECT t.id FROM records t WHERE t.kind IN ('task','followup','condition') AND
       json_extract(t.data,'$.engagementId') IS NOT NULL AND json_extract(t.data,'$.engagementId') != '' AND NOT EXISTS
       (SELECT 1 FROM records e WHERE e.space=t.space AND e.kind='engagement' AND e.id=json_extract(t.data,'$.engagementId')) LIMIT 1`).get();
     if (invalid) throw new Error('待办关联项目不存在，未保存任何更改。');
-    const invalidArtifact = target.prepare(`SELECT a.id FROM records a WHERE a.kind='artifact' AND json_extract(a.data,'$.projectId') IS NOT NULL AND json_extract(a.data,'$.projectId') != '' AND NOT EXISTS (SELECT 1 FROM records e WHERE e.space=a.space AND e.kind='engagement' AND e.id=json_extract(a.data,'$.projectId')) LIMIT 1`).get();
+    const invalidArtifact = stmt(target, `SELECT a.id FROM records a WHERE a.kind='artifact' AND json_extract(a.data,'$.projectId') IS NOT NULL AND json_extract(a.data,'$.projectId') != '' AND NOT EXISTS (SELECT 1 FROM records e WHERE e.space=a.space AND e.kind='engagement' AND e.id=json_extract(a.data,'$.projectId')) LIMIT 1`).get();
     if (invalidArtifact) throw new Error('产物关联的项目不存在，未保存任何更改。');
-    const invalidFollowUp = target.prepare(`SELECT c.id FROM records c WHERE c.kind='condition' AND json_extract(c.data,'$.followUpId') IS NOT NULL AND json_extract(c.data,'$.followUpId') != '' AND NOT EXISTS (SELECT 1 FROM records f WHERE f.space=c.space AND f.kind='followup' AND f.id=json_extract(c.data,'$.followUpId')) LIMIT 1`).get();
+    const invalidFollowUp = stmt(target, `SELECT c.id FROM records c WHERE c.kind='condition' AND json_extract(c.data,'$.followUpId') IS NOT NULL AND json_extract(c.data,'$.followUpId') != '' AND NOT EXISTS (SELECT 1 FROM records f WHERE f.space=c.space AND f.kind='followup' AND f.id=json_extract(c.data,'$.followUpId')) LIMIT 1`).get();
     if (invalidFollowUp) throw new Error('条件关联的等待事项不存在，未保存任何更改。');
+  }
+  function validateMutatedLinks(target, space, mutations) {
+    const exists = (kind, id) => Boolean(stmt(target, 'SELECT 1 FROM records WHERE space=? AND kind=? AND id=? LIMIT 1').get(space, kind, id));
+    const removedEngagements = new Set();
+    const removedFollowUps = new Set();
+    for (const m of mutations) {
+      if (m.after === null) {
+        if (m.kind === 'engagement') removedEngagements.add(m.id);
+        else if (m.kind === 'followup') removedFollowUps.add(m.id);
+        continue;
+      }
+      if (['task', 'followup', 'condition'].includes(m.kind) && m.after.engagementId && !exists('engagement', m.after.engagementId)) {
+        throw new Error('待办关联项目不存在，未保存任何更改。');
+      }
+      if (m.kind === 'artifact' && m.after.projectId && !exists('engagement', m.after.projectId)) {
+        throw new Error('产物关联的项目不存在，未保存任何更改。');
+      }
+      if (m.kind === 'condition' && m.after.followUpId && !exists('followup', m.after.followUpId)) {
+        throw new Error('条件关联的等待事项不存在，未保存任何更改。');
+      }
+    }
+    for (const id of removedEngagements) {
+      const child = stmt(target, `SELECT r.kind FROM records r JOIN relations rel ON rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id
+        WHERE r.space=? AND rel.related_id=? AND ((r.kind IN ('task','followup','condition') AND json_extract(r.data,'$.engagementId')=?)
+          OR (r.kind='artifact' AND json_extract(r.data,'$.projectId')=?)) LIMIT 1`).get(space, id, id, id);
+      if (child) throw new Error(child.kind === 'artifact' ? '产物关联的项目不存在，未保存任何更改。' : '待办关联项目不存在，未保存任何更改。');
+    }
+    for (const id of removedFollowUps) {
+      const child = stmt(target, `SELECT 1 FROM records r JOIN relations rel ON rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id
+        WHERE r.space=? AND r.kind='condition' AND rel.related_id=? AND json_extract(r.data,'$.followUpId')=? LIMIT 1`).get(space, id, id);
+      if (child) throw new Error('条件关联的等待事项不存在，未保存任何更改。');
+    }
   }
   // The metadata switch and derived-index upgrade are atomic. Existing business JSON is unchanged.
   if (readMeta(db, 'schemaVersion', 0) < 5) db.transaction(() => {
@@ -217,22 +281,22 @@ async function createPersistence({ filePath }) {
         if (m.after === null) remove(db, 'work', m.kind, m.id);
         else put(db, { space: 'work', kind: m.kind, id: m.id, data: m.after, at: recordAt(m.after) });
       }
-      validateLinks(db);
+      validateMutatedLinks(db, 'work', mutations);
       invalidateArtifacts(
         collectAffectedWorkProjects(mutations),
         '关联项目资料、行动或跟进条件已更新，建议重新核对',
         new Set(mutations.filter(m => m.kind === 'artifact').map(m => m.id)),
         command.confirmedAt,
       );
-      const createdAt = Math.max(command.confirmedAt, (db.prepare("SELECT max(at) AS at FROM records WHERE space='work' AND kind='event'").get().at || 0) + 1);
+      const createdAt = Math.max(command.confirmedAt, (stmt(db, "SELECT max(at) AS at FROM records WHERE space='work' AND kind='event'").get().at || 0) + 1);
       const event = { id: closure.eventId, proposalId: p.id, mode: 'work', sourceMessageId: p.sourceMessageId, sourceText: p.sourceText, mutations, createdAt };
       put(db, { space: 'work', kind: 'event', id: event.id, data: event, at: createdAt });
       put(db, { space: 'work', kind: 'closure', id: closure.id, data: closure, at: closure.confirmedAt });
       remove(db, 'work', 'capture_draft', 'active-work');
       bump('work', mutations.some(m => isBusinessKind(m.kind)));
       const result = { ok: true, closureId: closure.id, eventId: event.id, receipts: [] };
-      db.prepare('INSERT INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run('work', p.id, signature, JSON.stringify(result), command.confirmedAt);
-      db.prepare('INSERT INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run('work', `capture-session:${command.draftSessionId}`, '', JSON.stringify({ ok: true, receipts: [] }), command.confirmedAt);
+      stmt(db, 'INSERT INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run('work', p.id, signature, JSON.stringify(result), command.confirmedAt);
+      stmt(db, 'INSERT INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run('work', `capture-session:${command.draftSessionId}`, '', JSON.stringify({ ok: true, receipts: [] }), command.confirmedAt);
       return result;
     })();
   }
@@ -240,8 +304,8 @@ async function createPersistence({ filePath }) {
     const { start, end } = workDay(command.now ?? Date.now()); const limit = Math.min(3, Math.max(1, command.limit || 3));
     const group = (bucket, condition = '', params = [], reverse = false) => {
       const where = `i.space='work' AND i.bucket=?${condition}`;
-      const count = db.prepare(`SELECT count(*) AS count FROM work_index i WHERE ${where}`).get(bucket, ...params).count;
-      const rows = db.prepare(`SELECT r.data FROM work_index i JOIN records r ON r.space=i.space AND r.kind=i.kind AND r.id=i.id WHERE ${where} ORDER BY i.${bucket === 'waiting' || bucket === 'question' || bucket === 'condition' ? 'sort' : 'time'} ${reverse ? 'DESC' : 'ASC'},i.id LIMIT ?`).all(bucket, ...params, limit);
+      const count = stmt(db, `SELECT count(*) AS count FROM work_index i WHERE ${where}`).get(bucket, ...params).count;
+      const rows = stmt(db, `SELECT r.data FROM work_index i JOIN records r ON r.space=i.space AND r.kind=i.kind AND r.id=i.id WHERE ${where} ORDER BY i.${bucket === 'waiting' || bucket === 'question' || bucket === 'condition' ? 'sort' : 'time'} ${reverse ? 'DESC' : 'ASC'},i.id LIMIT ?`).all(bucket, ...params, limit);
       return { items: rows.map(row => JSON.parse(row.data)), count };
     };
     const today = group('task', ' AND i.time>=? AND i.time<?', [start, end]);
@@ -251,18 +315,19 @@ async function createPersistence({ filePath }) {
   }
   function stats(space) {
     const counts = Object.fromEntries(RECORD_KINDS.map(kind => [kind, 0]));
-    for (const row of db.prepare('SELECT kind,count(*) AS total FROM records WHERE space=? GROUP BY kind').all(space)) counts[row.kind] = row.total;
-    const tasks = db.prepare(`SELECT
-      sum(CASE WHEN json_extract(data,'$.done')=0 THEN 1 ELSE 0 END) AS openTasks,
-      sum(CASE WHEN json_extract(data,'$.done')=0 AND json_extract(data,'$.dueAt') IS NOT NULL AND
-        julianday(json_extract(data,'$.dueAt')) <= julianday(?) THEN 1 ELSE 0 END) AS dueTasks
-      FROM records WHERE space=? AND kind='task'`).get(new Date().toISOString(), space);
+    for (const row of stmt(db, 'SELECT kind,count(*) AS total FROM records WHERE space=? GROUP BY kind').all(space)) counts[row.kind] = row.total;
+    const openTasks = space === 'work'
+      ? stmt(db, "SELECT count(*) AS count FROM records WHERE space='work' AND kind='task' AND json_extract(data,'$.done')=0").get().count
+      : 0;
+    const dueTasks = space === 'work'
+      ? stmt(db, "SELECT count(*) AS count FROM work_index WHERE space='work' AND bucket='task' AND time<=?").get(Date.now()).count
+      : 0;
     let storageBytes = 0;
     if (filename !== ':memory:') for (const name of [filename, `${filename}-wal`, `${filename}-shm`]) {
       try { storageBytes += fs.statSync(name).size; } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
-    const dueFollowUps = space === 'work' ? db.prepare("SELECT count(*) AS count FROM work_index WHERE space='work' AND bucket IN ('waiting','question') AND sort<=?").get(Date.now()).count : 0;
-    return { space, counts, total: Object.values(counts).reduce((a, b) => a + b, 0), openTasks: tasks.openTasks || 0, dueTasks: tasks.dueTasks || 0, dueFollowUps, storageBytes };
+    const dueFollowUps = space === 'work' ? stmt(db, "SELECT count(*) AS count FROM work_index WHERE space='work' AND bucket IN ('waiting','question') AND sort<=?").get(Date.now()).count : 0;
+    return { space, counts, total: Object.values(counts).reduce((a, b) => a + b, 0), openTasks, dueTasks, dueFollowUps, storageBytes };
   }
   function query(command) {
     if (!RECORD_KINDS.includes(command.kind)) throw new Error('记录类型无效。');
@@ -270,8 +335,9 @@ async function createPersistence({ filePath }) {
     const where = ['r.space=?', 'r.kind=?'], args = [command.space, command.kind];
     if (command.dueOnly !== undefined && (typeof command.dueOnly !== 'boolean' || !['task', 'followup'].includes(command.kind))) throw new Error('到期筛选仅支持待办和自设回访。');
     const followupDue = command.dueOnly && command.kind === 'followup';
+    const taskDue = command.dueOnly && command.kind === 'task';
     if (followupDue) { where.push("i.bucket IN ('waiting','question') AND i.sort<=?"); args.push(Date.now()); }
-    else if (command.dueOnly) { where.push("json_extract(r.data,'$.done')=0 AND julianday(json_extract(r.data,'$.dueAt'))<=julianday(?)"); args.push(new Date().toISOString()); }
+    else if (taskDue) { where.push("i.bucket='task' AND i.time<=?"); args.push(Date.now()); }
     const filters = ['ids', 'names'];
     for (const field of filters) {
       if (command[field] !== undefined && (!Array.isArray(command[field]) || command[field].length > 200 || !command[field].every(x => typeof x === 'string'))) throw new Error('精确查询条件无效。');
@@ -288,13 +354,25 @@ async function createPersistence({ filePath }) {
       if (typeof command.relatedId !== 'string') throw new Error('关联查询条件无效。');
       where.push('EXISTS (SELECT 1 FROM relations rel WHERE rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id AND rel.related_id=?)'); args.push(command.relatedId);
     }
+    if (command.relatedIds !== undefined) {
+      if (!Array.isArray(command.relatedIds) || command.relatedIds.length > 200 || !command.relatedIds.every(x => typeof x === 'string')) throw new Error('关联查询条件无效。');
+      if (!command.relatedIds.length) return { items: [], nextCursor: null };
+      const placeholders = command.relatedIds.map(() => '?').join(',');
+      where.push(`EXISTS (SELECT 1 FROM relations rel WHERE rel.space=r.space AND rel.kind=r.kind AND rel.id=r.id AND rel.related_id IN (${placeholders}))`);
+      args.push(...command.relatedIds);
+    }
     if (command.query !== undefined && command.query !== '') {
       if (typeof command.query !== 'string' || command.query.length > 1000) throw new Error('搜索文本无效。');
       const terms = searchTerms(command.query);
       if (!terms.length) return { items: [], nextCursor: null };
-      for (const term of terms) {
-        if ([...term].length === 1) where.push('EXISTS (SELECT 1 FROM record_fts WHERE rowid=r.rid AND instr(lower(text),?)>0)');
-        else where.push('EXISTS (SELECT 1 FROM search_terms st WHERE st.space=r.space AND st.kind=r.kind AND st.id=r.id AND st.term=?)');
+      const multiTerms = terms.filter(term => [...term].length >= 2);
+      const singleTerms = terms.filter(term => [...term].length === 1);
+      for (const term of multiTerms) {
+        where.push('EXISTS (SELECT 1 FROM search_terms st WHERE st.space=r.space AND st.kind=r.kind AND st.id=r.id AND st.term=?)');
+        args.push(term);
+      }
+      for (const term of singleTerms) {
+        where.push('EXISTS (SELECT 1 FROM record_fts WHERE rowid=r.rid AND instr(lower(text),?)>0)');
         args.push(term);
       }
     }
@@ -304,9 +382,9 @@ async function createPersistence({ filePath }) {
         where.push('(i.sort>? OR (i.sort=? AND r.id>?))'); args.push(cursor.reviewAt, cursor.reviewAt, cursor.id);
       } else { where.push('(r.at<? OR (r.at=? AND r.id<?))'); args.push(cursor.at, cursor.at, cursor.id); }
     }
-    const join = followupDue ? ' JOIN work_index i ON i.space=r.space AND i.kind=r.kind AND i.id=r.id' : '';
+    const join = (followupDue || taskDue) ? ' JOIN work_index i ON i.space=r.space AND i.kind=r.kind AND i.id=r.id' : '';
     const order = followupDue ? 'i.sort ASC,r.id ASC' : 'r.at DESC,r.id DESC';
-    const rows = db.prepare(`SELECT r.*${followupDue ? ',i.sort AS reviewAt' : ''} FROM records r${join} WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ?`).all(...args, limit + 1);
+    const rows = stmt(db, `SELECT r.*${followupDue ? ',i.sort AS reviewAt' : ''} FROM records r${join} WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ?`).all(...args, limit + 1);
     const more = rows.length > limit; if (more) rows.pop();
     const last = rows.at(-1);
     return { items: rows.map(row => JSON.parse(row.data)), nextCursor: more ? encode({ at: last.at, id: last.id, ...(followupDue ? { reviewAt: last.reviewAt } : {}) }) : null };
@@ -314,7 +392,7 @@ async function createPersistence({ filePath }) {
   function commit(command) {
     const signature = createHash('sha256').update(stableJson(command)).digest('hex');
     return db.transaction(() => {
-      const previous = db.prepare('SELECT signature,result FROM applied WHERE space=? AND id=?').get(command.space, command.id);
+      const previous = stmt(db, 'SELECT signature,result FROM applied WHERE space=? AND id=?').get(command.space, command.id);
       if (previous) {
         if (previous.signature && previous.signature !== signature) throw new Error('同一批次标识被用于不同内容。');
         return { ...JSON.parse(previous.result), already: true };
@@ -334,24 +412,24 @@ async function createPersistence({ filePath }) {
         const draft = get(command.space, 'capture_draft', 'active-work');
         if (draft && command.redactSourceIds?.includes(draft.sourceMessageId)) {
           remove(db, command.space, 'capture_draft', 'active-work');
-          db.prepare('INSERT OR IGNORE INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run(command.space, `capture-session:${draft.sessionId}`, '', JSON.stringify({ ok: true, receipts: [] }), Date.now());
+          stmt(db, 'INSERT OR IGNORE INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run(command.space, `capture-session:${draft.sessionId}`, '', JSON.stringify({ ok: true, receipts: [] }), Date.now());
         }
         let cursor = 0;
         while (true) {
-          const rows = db.prepare("SELECT * FROM records WHERE space=? AND kind='event' AND rid>? ORDER BY rid LIMIT 200").all(command.space, cursor);
+          const rows = stmt(db, "SELECT * FROM records WHERE space=? AND kind='event' AND rid>? ORDER BY rid LIMIT 200").all(command.space, cursor);
           if (!rows.length) break;
           for (const row of rows) { const data = redactEvent(JSON.parse(row.data), command.redactSourceIds, retired); if (data) put(db, { ...fromRow(row), data }); }
           cursor = rows.at(-1).rid;
         }
       }
-      validateLinks(db);
+      validateMutatedLinks(db, command.space, command.mutations);
       if (command.space === 'work') {
         const explicitArtifacts = new Set(command.mutations.filter(m => m.kind === 'artifact').map(m => m.id));
         const ts = Date.now();
         invalidateArtifacts(collectAffectedWorkProjects(command.mutations), '关联项目资料、行动或跟进条件已更新，建议重新核对', explicitArtifacts, ts);
         invalidateArtifacts(redactedProjects, '关联来源原文或记忆已清理，原草稿正文已保留，请重新核对', explicitArtifacts, ts);
       }
-      const now = Math.max(Date.now(), (db.prepare("SELECT max(at) AS at FROM records WHERE space=? AND kind='event'").get(command.space).at || 0) + 1);
+      const now = Math.max(Date.now(), (stmt(db, "SELECT max(at) AS at FROM records WHERE space=? AND kind='event'").get(command.space).at || 0) + 1);
       if (command.event) {
         const event = { id: `event-${command.id}`, proposalId: command.id, mode: command.space, sourceMessageId: command.sourceMessageId || '',
           sourceText: command.sourceText || '', mutations: command.mutations, createdAt: now };
@@ -364,13 +442,13 @@ async function createPersistence({ filePath }) {
         targetCardType: ({ engagement: 'crm', task: 'projects', memory: 'custom', wallet: 'wallet', expense: 'wallet', rpg: 'rpg_status', person: 'relationships', custom: 'custom', artifact: 'projects' })[m.kind] || 'custom',
         targetCardTitle: m.after?.title || m.after?.clientName || m.after?.name || '已确认记录', summaryText: m.after === null ? '已删除' : m.before === null ? '已添加' : '已更新', deltaBadge: '已保存', timestamp: now })) : [];
       const result = { ok: true, receipts };
-      db.prepare('INSERT INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run(command.space, command.id, signature, JSON.stringify(result), now);
+      stmt(db, 'INSERT INTO applied(space,id,signature,result,at) VALUES (?,?,?,?,?)').run(command.space, command.id, signature, JSON.stringify(result), now);
       return result;
     })();
   }
   function undo(space, eventId) {
     return db.transaction(() => {
-      const row = db.prepare(`SELECT * FROM records WHERE space=? AND kind='event' AND json_extract(data,'$.revertedAt') IS NULL ORDER BY at DESC,rid DESC LIMIT 1`).get(space);
+      const row = stmt(db, `SELECT * FROM records WHERE space=? AND kind='event' AND json_extract(data,'$.revertedAt') IS NULL ORDER BY at DESC,rid DESC LIMIT 1`).get(space);
       if (!row) return { ok: false, error: '没有可撤销的变更。' };
       if (eventId !== undefined && eventId !== row.id) throw new Error('该操作之后已有新变更，请在变更记录中核对。');
       const event = JSON.parse(row.data), mutations = eventMutations(event);
@@ -379,7 +457,7 @@ async function createPersistence({ filePath }) {
         if (m.before === null) remove(db, space, m.kind, m.id);
         else put(db, { space, kind: m.kind, id: m.id, data: m.before, at: recordAt(m.before) });
       }
-      validateLinks(db);
+      validateMutatedLinks(db, space, mutations.map(m => ({ ...m, after: m.before })));
       event.revertedAt = Date.now(); put(db, { ...fromRow(row), data: event });
       if (space === 'work') {
         invalidateArtifacts(collectAffectedWorkProjects(mutations), '最近工作变更已撤销，建议重新核对草稿内容', new Set(mutations.filter(m => m.kind === 'artifact').map(m => m.id)), event.revertedAt);
@@ -417,7 +495,7 @@ async function createPersistence({ filePath }) {
     db.prepare('ATTACH DATABASE ? AS restoration').run(stagePath);
     try {
       db.transaction(() => {
-        db.exec(`DELETE FROM record_fts; DELETE FROM records; DELETE FROM meta; DELETE FROM applied;
+        db.exec(`DELETE FROM record_fts; DELETE FROM work_index; DELETE FROM relations; DELETE FROM search_terms; DELETE FROM records; DELETE FROM meta; DELETE FROM applied;
           INSERT INTO records SELECT * FROM restoration.records;
           INSERT INTO search_terms SELECT * FROM restoration.search_terms;
           INSERT INTO relations SELECT * FROM restoration.relations;
@@ -528,18 +606,22 @@ async function createPersistence({ filePath }) {
     try {
       if (closed) throw new Error('资料库已关闭。');
       if (!command || typeof command !== 'object' || typeof command.op !== 'string') throw new Error('资料请求无效。');
-      if (['bootstrap', 'list', 'get', 'transaction', 'undo', 'mode', 'stats', 'rebuildIndexes', 'saveDraft', 'commitCapture', 'workHome'].includes(command.op) && !SPACES.includes(command.space)) throw new Error('必须明确指定工作或生活空间。');
+      if (['bootstrap', 'list', 'get', 'getMany', 'transaction', 'undo', 'mode', 'stats', 'rebuildIndexes', 'saveDraft', 'commitCapture', 'workHome'].includes(command.op) && !SPACES.includes(command.space)) throw new Error('必须明确指定工作或生活空间。');
       if (['saveDraft', 'commitCapture', 'workHome'].includes(command.op) && command.space !== 'work') throw new Error('收尾操作仅属于工作空间。');
       switch (command.op) {
-        case 'init': return { ready: readMeta(db, 'ready', false), mode: metadata().mode, settings: metadata().settings };
+        case 'init': {
+          const meta = metadata();
+          return { ready: readMeta(db, 'ready', false), mode: meta.mode, settings: meta.settings, revisions: meta.revisions };
+        }
         case 'migrate': return migrate(command);
         case 'bootstrap': {
           const rows = [];
-          for (const kind of RECORD_KINDS) rows.push(...db.prepare('SELECT * FROM records WHERE space=? AND kind=? ORDER BY at DESC,id DESC LIMIT 50').all(command.space, kind).map(fromRow));
+          for (const kind of RECORD_KINDS) rows.push(...stmt(db, 'SELECT * FROM records WHERE space=? AND kind=? ORDER BY at DESC,id DESC LIMIT 50').all(command.space, kind).map(fromRow));
           return makeBootstrap(metadata(), rows, stats(command.space));
         }
         case 'list': return query(command);
         case 'get': if (!RECORD_KINDS.includes(command.kind) || typeof command.id !== 'string') throw new Error('记录标识无效。'); return get(command.space, command.kind, command.id);
+        case 'getMany': return getMany(command.space, command.kind, command.ids);
         case 'transaction': return commit(command);
         case 'saveDraft': return saveDraft(command);
         case 'commitCapture': return commitCapture(command);

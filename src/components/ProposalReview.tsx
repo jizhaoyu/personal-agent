@@ -20,6 +20,15 @@ interface Props {
 type GroupName = 'record' | 'self' | 'waiting' | 'condition' | 'question';
 const groupOf = (operation: WorkOperation): GroupName => operation.target === 'task' ? 'self' : operation.target === 'condition' ? 'condition' : operation.target === 'followup' ? operation.after?.kind === 'waiting' || operation.before?.kind === 'waiting' ? 'waiting' : 'question' : 'record';
 
+function useSafeMemo<T>(factory: () => T, deps: readonly unknown[]): T {
+  const internals = (React as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H?: unknown } })
+    .__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (typeof (React as { useMemo?: unknown }).useMemo === 'function' && (!internals || internals.H != null)) {
+    return (React as { useMemo: typeof React.useMemo }).useMemo(factory, deps as React.DependencyList);
+  }
+  return factory();
+}
+
 export function ProposalReview({ proposal, engagements, conflicts = [], projectBindingId, onResolveConflict, onChange, onConfirm, onDiscard, onReparse, busy = false }: Props) {
   const { lang, t } = useI18n();
   const fieldNames: Record<string, string> = {
@@ -70,22 +79,32 @@ export function ProposalReview({ proposal, engagements, conflicts = [], projectB
   function edit(index: number, patch: Record<string, unknown>) {
     onChange({ ...proposal, operations: proposal.operations.map((operation, i) => i === index ? { ...operation, after: { ...operation.after, ...patch } } as WorkOperation : operation) });
   }
-  const projects = [...new Map([...engagements, ...proposal.operations.filter(operation => operation.target === 'engagement' && operation.after).map(operation => operation.after as Engagement)].map(project => [project.id, project])).values()];
-  const isolatedInternalNoteCount = engagements.filter(item => (item.internalContext || '').trim().length > 0).length;
-  const groups = new Map<string, { name: string; operations: { operation: WorkOperation; index: number }[] }>();
-  const counts = new Map<string, { verb: string; label: string; count: number }>();
-  proposal.operations.forEach((operation, index) => {
-    const verb = operationVerb(operation);
-    const label = countLabels[operation.target];
-    const key = `${verb}:${operation.target}`;
-    const entry = counts.get(key);
-    if (entry) entry.count++;
-    else counts.set(key, { verb, label, count: 1 });
-    const projectId = operation.target === 'engagement' ? operation.entityId : operation.target === 'task' || operation.target === 'followup' || operation.target === 'condition' ? operation.after?.engagementId || operation.before?.engagementId || '' : '';
-    const project = projects.find(item => item.id === projectId);
-    const group = groups.get(projectId) || { name: project ? `${project.clientName} · ${project.title}` : t('proposal.thisCommunication'), operations: [] };
-    group.operations.push({ operation, index }); groups.set(projectId, group);
-  });
+  const projects = useSafeMemo(
+    () => [...new Map([...engagements, ...proposal.operations.filter(operation => operation.target === 'engagement' && operation.after).map(operation => operation.after as Engagement)].map(project => [project.id, project])).values()],
+    [engagements, proposal.operations],
+  );
+  const isolatedInternalNoteCount = useSafeMemo(
+    () => engagements.filter(item => (item.internalContext || '').trim().length > 0).length,
+    [engagements],
+  );
+  const { groups, counts } = useSafeMemo(() => {
+    const nextGroups = new Map<string, { name: string; operations: { operation: WorkOperation; index: number }[] }>();
+    const nextCounts = new Map<string, { verb: string; label: string; count: number }>();
+    proposal.operations.forEach((operation, index) => {
+      const verb = operationVerb(operation);
+      const label = countLabels[operation.target];
+      const key = `${verb}:${operation.target}`;
+      const entry = nextCounts.get(key);
+      if (entry) entry.count++;
+      else nextCounts.set(key, { verb, label, count: 1 });
+      const projectId = operation.target === 'engagement' ? operation.entityId : operation.target === 'task' || operation.target === 'followup' || operation.target === 'condition' ? operation.after?.engagementId || operation.before?.engagementId || '' : '';
+      const project = projects.find(item => item.id === projectId);
+      const group = nextGroups.get(projectId) || { name: project ? `${project.clientName} · ${project.title}` : t('proposal.thisCommunication'), operations: [] };
+      group.operations.push({ operation, index });
+      nextGroups.set(projectId, group);
+    });
+    return { groups: nextGroups, counts: nextCounts };
+  }, [proposal.operations, projects, lang]);
   function projectSelect(index: number, selected = '') {
     return <label>{t('proposal.linkedProjectLabel')}<select aria-label={t('proposal.linkedProjectAria', { index: index + 1 })} value={selected} onChange={event => edit(index, { engagementId: event.target.value || undefined })}><option value="">{t('proposal.unlinkedOption')}</option>{projects.map(project => <option key={project.id} value={project.id}>{project.clientName} · {project.title}</option>)}</select></label>;
   }
@@ -177,7 +196,7 @@ export function ProposalReview({ proposal, engagements, conflicts = [], projectB
       {conflicts.length > 0 && <p>{t('proposal.resolveConflictsHint', { count: conflicts.length })}</p>}
     </div>}
     {proposal.warnings.length > 0 && <div className="notice"><AlertCircle size={14}/><div>{proposal.warnings.map((warning, index) => <p key={index}>{warning}</p>)}</div></div>}
-    {conflicts.length > 0 && <section className="review-conflicts" aria-label={t('proposal.conflictsAria')}><h4>{t('proposal.conflictsHeading')}</h4>{conflicts.map(conflict => <article key={conflict.id}><strong>{fieldNames[conflict.field] || conflict.field}</strong><p>{t('proposal.conflictOriginal')}{valueText(conflict.original)}</p><p>{t('proposal.conflictCurrent')}{valueText(conflict.current)}</p><p>{t('proposal.conflictProposed')}{valueText(conflict.proposed)}</p><div className="button-row"><button className="soft-btn" onClick={() => onResolveConflict?.(conflict.id, 'current')}>{t('proposal.keepCurrentBtn')}</button><button className="soft-btn" onClick={() => onResolveConflict?.(conflict.id, 'proposed')}>{t('proposal.useProposedBtn')}</button></div></article>)}</section>}
+    {conflicts.length > 0 && <section className="review-conflicts" aria-label={t('proposal.conflictsAria')}><h4>{t('proposal.conflictsHeading')}</h4>{conflicts.map(conflict => <article key={conflict.id}><strong>{fieldNames[conflict.field] || conflict.field}</strong><p>{t('proposal.conflictOriginal')}{valueText(conflict.original)}</p><p>{t('proposal.conflictCurrent')}{valueText(conflict.current)}</p><p>{t('proposal.conflictProposed')}{valueText(conflict.proposed)}</p><div className="button-row"><button type="button" className="soft-btn" onClick={() => onResolveConflict?.(conflict.id, 'current')}>{t('proposal.keepCurrentBtn')}</button><button type="button" className="soft-btn" onClick={() => onResolveConflict?.(conflict.id, 'proposed')}>{t('proposal.useProposedBtn')}</button></div></article>)}</section>}
     {[...groups].map(([id, group]) => <div className="review-project-group" key={id}><h4>{group.name}</h4>{(['record', 'self', 'waiting', 'condition', 'question'] as const).map(groupName => {
       const operations = group.operations.filter(item => groupOf(item.operation) === groupName);
       if (!operations.length) return null;
@@ -185,7 +204,7 @@ export function ProposalReview({ proposal, engagements, conflicts = [], projectB
         const item = operation.after || operation.before;
         const title = item && ('title' in item ? item.title : 'actionTitle' in item ? `${t('proposal.conditionTitlePrefix')}${item.conditionText}${t('proposal.conditionTitleMid')}${item.actionTitle}` : item.fact);
         return <article className="operation-card" key={`${operation.target}-${operation.entityId}`}>
-          <header><div><span className="eyebrow">{operationVerb(operation)}{t('proposal.recordEyebrowSuffix')}</span><p className="review-item-title">{title || t('proposal.unfilledTitle')}</p></div><button className="text-btn" onClick={() => onChange({ ...proposal, operations: proposal.operations.filter((_, i) => i !== index) })}>{t('proposal.ignoreItemBtn')}</button></header>
+          <header><div><span className="eyebrow">{operationVerb(operation)}{t('proposal.recordEyebrowSuffix')}</span><p className="review-item-title">{title || t('proposal.unfilledTitle')}</p></div><button type="button" className="text-btn" onClick={() => onChange({ ...proposal, operations: proposal.operations.filter((_, i) => i !== index) })}>{t('proposal.ignoreItemBtn')}</button></header>
           {changes(operation)}
           {operation.target === 'task' && operation.after?.assignee && operation.after.assignee !== '我' && <p className="notice small">{t('proposal.originalAssigneeNotice', { name: operation.after.assignee })}</p>}
           {operation.target === 'task' && (operation.after?.sourceDeadlineText || operation.after?.deadline) && <p className="muted small">{t('proposal.sourceDateExprPrefix')}{operation.after.sourceDeadlineText || operation.after.deadline}</p>}
@@ -197,6 +216,6 @@ export function ProposalReview({ proposal, engagements, conflicts = [], projectB
     {!proposal.operations.length && <p className="empty-text">{t('proposal.noChangesEmpty')}</p>}
     <details className="review-source"><summary><FileText size={14}/>{t('proposal.sourceSectionSummary')}</summary><p>{proposal.sourceText}</p></details>
     <details className="review-boundary"><summary><ShieldCheck size={14}/>{t('proposal.isolationSummary')}</summary><p>{t('proposal.isolationBody', { count: isolatedInternalNoteCount })}</p></details>
-    <footer className="button-row proposal-actions"><button className="primary-btn" onClick={onConfirm} disabled={busy || !!proposal.clarification || !proposal.operations.length || conflicts.length > 0}><Check size={15}/>{t('proposal.confirmAndSaveBtn')}</button><button className="text-btn" onClick={onDiscard}><X size={14}/>{t('proposal.discardAllBtn')}</button><button className="text-btn" onClick={onReparse} disabled={busy}><RotateCcw size={14}/>{t('proposal.reparseCurrentBtn')}</button></footer>
+    <footer className="button-row proposal-actions"><button type="button" className="primary-btn" onClick={onConfirm} disabled={busy || !!proposal.clarification || !proposal.operations.length || conflicts.length > 0}><Check size={15}/>{t('proposal.confirmAndSaveBtn')}</button><button type="button" className="text-btn" onClick={onDiscard}><X size={14}/>{t('proposal.discardAllBtn')}</button><button type="button" className="text-btn" onClick={onReparse} disabled={busy}><RotateCcw size={14}/>{t('proposal.reparseCurrentBtn')}</button></footer>
   </section>;
 }

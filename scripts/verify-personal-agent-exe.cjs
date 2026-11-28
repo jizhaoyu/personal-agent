@@ -5,7 +5,15 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
-const PLAYWRIGHT = 'D:/DevEnv/apps/Python/Python311/Lib/site-packages/playwright/driver/package';
+const LEGACY_PLAYWRIGHT_PACKAGE = 'D:/DevEnv/apps/Python/Python311/Lib/site-packages/playwright/driver/package';
+function resolvePlaywrightPackage() {
+  for (const candidate of [process.env.LOOMA_PLAYWRIGHT_PACKAGE, process.env.LOOMA_PLAYWRIGHT_MODULE, 'playwright']) {
+    if (!candidate) continue;
+    try { return require.resolve(candidate); } catch { /* Try next candidate */ }
+  }
+  if (fs.existsSync(LEGACY_PLAYWRIGHT_PACKAGE)) return LEGACY_PLAYWRIGHT_PACKAGE;
+  throw new Error('Playwright module not found. Set LOOMA_PLAYWRIGHT_PACKAGE or LOOMA_PLAYWRIGHT_MODULE.');
+}
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 function inventory(root, prefix = '') {
   return fs.readdirSync(path.join(root, prefix), { withFileTypes: true }).flatMap(entry => {
@@ -161,7 +169,7 @@ async function verify() {
   const shot = name => page.screenshot({path:path.join(output,`${name}.png`),fullPage:true});
   try {
     await check('original delivered EXE startup without debug flags or modified entrypoint',()=>originalPackageSmoke(source,path.join(temp,'original-smoke-profile')));
-    const { _electron } = require(process.env.LOOMA_PLAYWRIGHT_PACKAGE || PLAYWRIGHT);
+    const { _electron } = require(resolvePlaywrightPackage());
     const launchEnv={...process.env,NODE_ENV:'production'};delete launchEnv.ELECTRON_RUN_AS_NODE;delete launchEnv.LOOMA_REAL_API_KEY;
     app = await _electron.launch({executablePath:path.join(copied,'Looma.exe'),cwd:copied,timeout:30000,env:launchEnv});
     page = await app.firstWindow();

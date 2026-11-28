@@ -81,6 +81,12 @@ function load(name, react = React, repository = { query: async () => ({ items: [
   }, { filename });
   return module.exports[name];
 }
+const statelessReact = {
+  ...React,
+  useState(initial) { return [typeof initial === 'function' ? initial() : initial, () => {}]; },
+  useRef(initial) { return { current: initial }; },
+  useEffect() {},
+};
 function harness(name, repository) {
   const values = [], refs = []; let stateIndex = 0, refIndex = 0; let effects = [];
   const react = { ...React,
@@ -193,7 +199,7 @@ test('review groups known changes, own actions, waiting and questions without in
   assert.match(markup, /2026-11-02/); assert.doesNotMatch(markup, /2026-11-02[^<]{0,30}09:00/);
 });
 test('unresolved rebase conflicts block confirmation and expose the actual field choices', () => {
-  const changes = []; const component = load('ProposalReview');
+  const changes = []; const component = load('ProposalReview', statelessReact);
   const tree = component({ proposal, engagements: [project], conflicts: [{ id: 'budget-conflict', target: 'engagement', entityId: project.id, field: 'budgetAmount', original: 80000, current: 100000, proposed: 120000 }], onResolveConflict: (...args) => changes.push(args), onChange: noop, onConfirm: noop, onDiscard: noop, onReparse: noop });
   const confirm = find(tree, node => node.type === 'button' && /确认并保存|确认收尾/.test(text(node))); assert.equal(confirm.props.disabled, true);
   const keep = find(tree, node => node.type === 'button' && /保留当前/.test(text(node))); assert.ok(keep); keep.props.onClick();
@@ -201,7 +207,7 @@ test('unresolved rebase conflicts block confirmation and expose the actual field
   assert.match(text(tree), /先解决.*冲突.*再保存/);
 });
 test('review summarizes operations and hides empty categories and routine editors', () => {
-  const component = load('ProposalReview');
+  const component = load('ProposalReview', statelessReact);
   const tree = component({ proposal: { ...proposal, operations: proposal.operations.filter(op => op.target === 'task') }, engagements: [project], onChange: noop, onConfirm: noop, onDiscard: noop, onReparse: noop });
   assert.match(text(find(tree, node => node.props?.className === 'review-overview')), /新增 1 条行动/);
   assert.equal(find(tree, node => node.props?.['aria-label'] === '等待客户'), undefined);
@@ -210,7 +216,7 @@ test('review summarizes operations and hides empty categories and routine editor
   assert.equal(editor.props.open, undefined);
 });
 test('review surfaces project clarification and keeps confirm disabled', () => {
-  const component = load('ProposalReview');
+  const component = load('ProposalReview', statelessReact);
   const tree = component({ proposal: { ...proposal, clarification: { kind: 'project', message: '同客户有两个项目，请选择归属。' } }, engagements: [project], onChange: noop, onConfirm: noop, onDiscard: noop, onReparse: noop });
   assert.match(text(find(tree, node => node.props?.className === 'review-blockers')), /同客户有两个项目/);
   assert.equal(find(tree, node => node.type === 'button' && /确认并保存/.test(text(node))).props.disabled, true);
@@ -306,7 +312,7 @@ test('work summary items display linked project and open project continuation in
 });
 
 test('ProposalReview does not treat artifact drafts as editable memory facts', () => {
-  const ProposalReview = load('ProposalReview');
+  const ProposalReview = load('ProposalReview', statelessReact);
   const artifact = { id: 'artifact', projectId: project.id, title: '报价草稿', content: '待核对内容' };
   const tree = ProposalReview({ proposal: { ...proposal, operations: [
     { target: 'artifact', entityId: artifact.id, before: null, after: artifact },
@@ -315,7 +321,7 @@ test('ProposalReview does not treat artifact drafts as editable memory facts', (
 });
 
 test('ProposalReview and WorkBench render and manage M2 ConditionIntent candidates and ready highlights', async () => {
-  const ProposalReview = load('ProposalReview');
+  const ProposalReview = load('ProposalReview', statelessReact);
   const cond = {
     id: 'cond-1',
     space: 'work',

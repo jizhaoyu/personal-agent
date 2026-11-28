@@ -9,6 +9,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -17,6 +18,11 @@ import android.provider.Settings;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /** AlarmManager work survives a destroyed WebView; no foreground service is used. */
 public final class TodoScheduler {
     public static final String ACTION_DUE = "com.looma.agent.TODO_DUE";
@@ -24,6 +30,9 @@ public final class TodoScheduler {
     public static final String EXTRA_ID = "looma_todo_id";
     public static final int PERMISSION_REQUEST = 704;
     private static final String CHANNEL_ID = "looma_todos";
+    private static final String ALARM_PREFS = "looma_todo_alarms";
+    private static final String KEY_ACTIVE_KEYS = "active_keys";
+    private static final ExecutorService RECONCILE_EXECUTOR = Executors.newSingleThreadExecutor();
 
     private TodoScheduler() {}
 
@@ -140,6 +149,27 @@ public final class TodoScheduler {
 
     private static String tag(JSONObject todo) { return "todo:" + todo.optString("space") + ":" + todo.optString("id"); }
 
+    private static String keyOf(JSONObject todo) { return todo.optString("space") + ":" + todo.optString("id"); }
+
+    private static Set<String> loadActiveAlarmKeys(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(ALARM_PREFS, Context.MODE_PRIVATE);
+        Set<String> stored = prefs.getStringSet(KEY_ACTIVE_KEYS, null);
+        return stored == null ? new HashSet<>() : new HashSet<>(stored);
+    }
+
+    private static void saveActiveAlarmKeys(Context context, Set<String> keys) {
+        context.getSharedPreferences(ALARM_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putStringSet(KEY_ACTIVE_KEYS, new HashSet<>(keys))
+                .apply();
+    }
+
+    private static void markActiveAlarmKey(Context context, String key, boolean active) {
+        Set<String> keys = loadActiveAlarmKeys(context);
+        boolean changed = active ? keys.add(key) : keys.remove(key);
+        if (changed) saveActiveAlarmKeys(context, keys);
+    }
+
     private static Uri identity(JSONObject todo, String kind) {
         return new Uri.Builder().scheme("looma-todo").authority(kind)
                 .appendPath(todo.optString("space")).appendPath(todo.optString("id")).build();
@@ -170,35 +200,78 @@ public final class TodoScheduler {
         cancelNotification(context, todo);
     }
 
-    private static void reconcileOne(Context context, JSONObject todo) {
+    private static boolean scheduleAlarmOnly(Context context, JSONObject todo) {
         cancelAlarm(context, todo);
-        if (!TodoStore.get(context).enabled() || !notificationsGranted(context)
-                || !"pending".equals(todo.optString("status")) || !todo.has("dueAt")
-                || todo.optBoolean("needsTime", false)) {
-            cancelNotification(context, todo);
-            return;
-        }
-        if (todo.optLong("notifiedRevision", 0) == todo.optLong("revision")) return;
         AlarmManager alarms = context.getSystemService(AlarmManager.class);
-        if (alarms == null) return;
+        if (alarms == null) return false;
         long due = TodoRules.parseDueAt(todo.optString("dueAt"));
         long when = Math.max(System.currentTimeMillis() + 100, due);
         PendingIntent pending = alarmIntent(context, todo);
         try {
             if (exactGranted(context)) alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pending);
             else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pending);
+            return true;
         } catch (SecurityException denied) {
             // Exact permission can be revoked between the check and setExact.
-            try { alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pending); }
-            catch (RuntimeException ignored) { /* Stored todo remains pending and retryable. */ }
+            try {
+                alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, pending);
+                return true;
+            } catch (RuntimeException ignored) {
+                /* Stored todo remains pending and retryable. */
+                return false;
+            }
         }
+    }
+
+    private static void reconcileOne(Context context, JSONObject todo) {
+        String key = keyOf(todo);
+        cancelAlarm(context, todo);
+        if (!TodoStore.get(context).enabled() || !notificationsGranted(context)
+                || !"pending".equals(todo.optString("status")) || !todo.has("dueAt")
+                || todo.optBoolean("needsTime", false)) {
+            cancelNotification(context, todo);
+            markActiveAlarmKey(context, key, false);
+            return;
+        }
+        if (todo.optLong("notifiedRevision", 0) == todo.optLong("revision")) {
+            markActiveAlarmKey(context, key, false);
+            return;
+        }
+        boolean scheduled = scheduleAlarmOnly(context, todo);
+        markActiveAlarmKey(context, key, scheduled);
+    }
+
+    public static void reconcileAsync(final Context context) {
+        if (context == null) return;
+        final Context app = context.getApplicationContext();
+        RECONCILE_EXECUTOR.execute(() -> reconcile(app));
     }
 
     public static void reconcile(Context context) {
         synchronized (TodoStore.LOCK) {
             try {
-                JSONArray todos = TodoStore.get(context).list(null);
-                for (int i = 0; i < todos.length(); i++) reconcileOne(context, todos.getJSONObject(i));
+                TodoStore store = TodoStore.get(context);
+                boolean activeMode = store.enabled() && notificationsGranted(context);
+                JSONArray todos = store.list(null);
+                Set<String> prevKeys = loadActiveAlarmKeys(context);
+                Set<String> nextKeys = new HashSet<>();
+                for (int i = 0; i < todos.length(); i++) {
+                    JSONObject todo = todos.getJSONObject(i);
+                    String key = keyOf(todo);
+                    boolean shouldSchedule = activeMode
+                            && "pending".equals(todo.optString("status"))
+                            && todo.has("dueAt")
+                            && !todo.optBoolean("needsTime", false)
+                            && todo.optLong("notifiedRevision", 0) != todo.optLong("revision");
+                    if (shouldSchedule) {
+                        if (scheduleAlarmOnly(context, todo)) {
+                            nextKeys.add(key);
+                        }
+                    } else if (prevKeys.contains(key)) {
+                        cancel(context, todo);
+                    }
+                }
+                saveActiveAlarmKeys(context, nextKeys);
             } catch (Exception ignored) { /* Do not crash boot or the Activity on inaccessible storage. */ }
         }
     }

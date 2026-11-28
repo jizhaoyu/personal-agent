@@ -828,3 +828,15 @@
   min-height: 44px;
   font-size: var(--input-font-size, 16px);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .checkin-square--today-next {
+    animation: none;
+  }
+
+  .checkin-progress-fill,
+  .checkin-square,
+  .checkin-card {
+    transition: none;
+  }
+}

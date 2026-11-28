@@ -1,7 +1,15 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const todoFocusHandlers = new Set();
+const beforeCloseHandlers = new Set();
+const quickCaptureHandlers = new Set();
 let queuedTodoFocus = null;
+const sharedBeforeCloseListener = (_event, requestId) => {
+  for (const handler of [...beforeCloseHandlers]) handler(requestId);
+};
+const sharedQuickCaptureListener = (_event, text) => {
+  for (const handler of [...quickCaptureHandlers]) handler(text);
+};
 // Notification clicks may arrive while React is still mounting after cold start.
 ipcRenderer.on('todo:focus', (_event, value) => {
   if (!value || !['life', 'work'].includes(value.space) || typeof value.id !== 'string') return;
@@ -15,12 +23,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   closeWindow: () => ipcRenderer.invoke('window:close'),
   onBeforeClose: handler => {
     if (typeof handler !== 'function') throw new TypeError('退出保存处理器无效');
-    const listener = (_event, requestId) => handler(requestId);
-    ipcRenderer.on('window:prepareClose', listener);
-    void ipcRenderer.invoke('window:closeGuardReady', true).catch(() => {});
+    const wasEmpty = beforeCloseHandlers.size === 0;
+    beforeCloseHandlers.add(handler);
+    if (wasEmpty) {
+      ipcRenderer.on('window:prepareClose', sharedBeforeCloseListener);
+      void ipcRenderer.invoke('window:closeGuardReady', true).catch(() => {});
+    }
     return () => {
-      ipcRenderer.removeListener('window:prepareClose', listener);
-      void ipcRenderer.invoke('window:closeGuardReady', false).catch(() => {});
+      if (!beforeCloseHandlers.delete(handler)) return;
+      if (beforeCloseHandlers.size === 0) {
+        ipcRenderer.removeListener('window:prepareClose', sharedBeforeCloseListener);
+        void ipcRenderer.invoke('window:closeGuardReady', false).catch(() => {});
+      }
     };
   },
   confirmClose: (success, requestId) => ipcRenderer.invoke('window:closePrepared', { success, requestId }),
@@ -52,9 +66,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   notifyDue: (summary) => ipcRenderer.invoke('notifications:due', summary),
   onQuickCapture: handler => {
     if (typeof handler !== 'function') throw new TypeError('快速整理处理器无效');
-    const listener = (_event, text) => handler(text);
-    ipcRenderer.on('quick-capture:paste', listener);
-    return () => ipcRenderer.removeListener('quick-capture:paste', listener);
+    const wasEmpty = quickCaptureHandlers.size === 0;
+    quickCaptureHandlers.add(handler);
+    if (wasEmpty) ipcRenderer.on('quick-capture:paste', sharedQuickCaptureListener);
+    return () => {
+      if (!quickCaptureHandlers.delete(handler)) return;
+      if (quickCaptureHandlers.size === 0) {
+        ipcRenderer.removeListener('quick-capture:paste', sharedQuickCaptureListener);
+      }
+    };
   },
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   setContentProtection: flag => ipcRenderer.invoke('window:setContentProtection', flag),

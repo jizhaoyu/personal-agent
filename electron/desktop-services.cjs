@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { AGENT_PROMPT, sanitizeAgentInput, validateAgentContent } = require('../shared/agent-model.cjs');
 
 const LOOPBACKS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -60,13 +61,17 @@ function getWindowTarget({ nodeEnv, isPackaged, indexPath }) {
 }
 
 function validateEndpoint(value) {
-  if (typeof value !== 'string' || value.length > 2048 || /[\\\s]/.test(value)) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s\\\u0000-\u001f\u007f]/.test(value)) {
     throw new Error('模型地址格式无效');
   }
   let url;
   try { url = new URL(value); } catch { throw new Error('模型地址格式无效'); }
+  const hostLower = url.hostname.toLowerCase();
+  if (hostLower === '0.0.0.0' || hostLower.startsWith('169.254.')) {
+    throw new Error('模型地址指向受限本机/链路地址');
+  }
   if (url.username || url.password || url.search || url.hash ||
-      !(url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACKS.has(url.hostname)))) {
+      !(url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACKS.has(hostLower)))) {
     throw new Error('模型地址仅支持 HTTPS，或本机 Ollama 的 HTTP 地址；地址不能包含凭据、查询参数或片段');
   }
   return url.href.replace(/\/+$/, '');
@@ -139,8 +144,8 @@ function validateModelContent(content) {
   for (const engagement of data.engagements) {
     if (!engagement || typeof engagement !== 'object' || Array.isArray(engagement) ||
         Object.keys(engagement).some(key => !['id', 'clientName', 'title', 'budgetAmount', 'stage', 'shareableSummary', 'nextAction'].includes(key)) ||
-        !shortString(engagement.clientName, 200) || !shortString(engagement.title, 300) ||
-        (engagement.id !== undefined && !shortString(engagement.id, 200)) ||
+        !shortString(engagement.clientName, 200)?.trim() || !shortString(engagement.title, 300)?.trim() ||
+        (engagement.id !== undefined && !shortString(engagement.id, 200)?.trim()) ||
         (engagement.budgetAmount !== undefined && (!Number.isFinite(engagement.budgetAmount) || engagement.budgetAmount < 0 || engagement.budgetAmount > 1e12)) ||
         (engagement.stage !== undefined && !STAGES.has(engagement.stage)) ||
         ['shareableSummary', 'nextAction'].some(key => engagement[key] !== undefined && shortString(engagement[key]) === undefined)) {
@@ -150,7 +155,7 @@ function validateModelContent(content) {
   for (const task of data.tasks) {
     if (!task || typeof task !== 'object' || Array.isArray(task) ||
         Object.keys(task).some(key => !['id', 'engagementId', 'title', 'dueAt', 'sourceDeadlineText'].includes(key)) ||
-        !shortString(task.title, 500) ||
+        !shortString(task.title, 500)?.trim() ||
         ['id', 'engagementId', 'sourceDeadlineText'].some(key => task[key] !== undefined && !shortString(task[key], 500)) ||
         (task.dueAt !== undefined && !validTimestamp(task.dueAt))) {
       throw new Error('模型返回的待办结构或日期无效');
@@ -166,6 +171,12 @@ function createDesktopServices({ userDataPath, safeStorage, fetchImpl = globalTh
   let connection = { apiBaseUrl: 'https://api.deepseek.com/v1', modelName: 'deepseek-chat', enabled: false, apiKey: '' };
   let persistent = false;
   const requests = new Map();
+  let credentialQueue = Promise.resolve();
+  const serializeCredentials = fn => {
+    const next = credentialQueue.then(fn, fn);
+    credentialQueue = next.catch(() => {});
+    return next;
+  };
   const encryptionAvailable = () => {
     try { return Boolean(safeStorage?.isEncryptionAvailable()); } catch { return false; }
   };
@@ -192,96 +203,129 @@ function createDesktopServices({ userDataPath, safeStorage, fetchImpl = globalTh
   });
 
   async function saveModelConnection(value) {
-    if (!value || typeof value !== 'object') throw new Error('连接配置无效');
-    const apiBaseUrl = validateEndpoint(value.apiBaseUrl);
-    const modelName = shortString(value.modelName, 200)?.trim();
-    if (!modelName || typeof value.enabled !== 'boolean' ||
-        (value.apiKey !== undefined && (typeof value.apiKey !== 'string' || value.apiKey.length > 8192 || /[\r\n]/.test(value.apiKey)))) {
-      throw new Error('模型名称、启用状态或凭据格式无效');
-    }
-    // Changing the endpoint never silently forwards an old provider's key.
-    const apiKey = value.apiKey !== undefined ? value.apiKey.trim()
-      : apiBaseUrl === connection.apiBaseUrl ? connection.apiKey : '';
-    const next = { apiBaseUrl, modelName, enabled: value.enabled, apiKey };
-    if (next.enabled && !apiKey && !LOOPBACKS.has(new URL(apiBaseUrl).hostname)) throw new Error('请先配置 API Key 后启用模型');
-    const record = { version: 1, apiBaseUrl, modelName, enabled: next.enabled };
-    persistent = false;
-    try {
-      if (apiKey && !encryptionAvailable()) {
-        if (fs.existsSync(credentialPath)) fs.unlinkSync(credentialPath);
-      } else {
-        if (apiKey) record.encryptedKey = safeStorage.encryptString(apiKey).toString('base64');
-        fs.mkdirSync(userDataPath, { recursive: true });
-        const temporaryPath = `${credentialPath}.tmp`;
-        fs.writeFileSync(temporaryPath, JSON.stringify(record), { mode: 0o600 });
-        fs.renameSync(temporaryPath, credentialPath);
-        persistent = true;
-      }
-    } catch {
-      // A valid key remains session-only if the OS store or filesystem is unavailable.
-      persistent = false;
-    }
-    connection = next;
-    return modelStatus();
-  }
-
-  async function clearModelConnection() {
-    for (const controller of requests.values()) controller.abort();
-    for (const filename of [credentialPath, legacyCredentialPath, `${credentialPath}.tmp`, `${legacyCredentialPath}.tmp`]) {
-      if (fs.existsSync(filename)) fs.unlinkSync(filename);
-    }
-    connection = { ...connection, apiKey: '', enabled: false };
-    persistent = false;
-  }
-
-  async function migrateLegacyConnection(value) {
-    // Renderer cleanup is permitted only after the legacy secret has a durable,
-    // OS-encrypted copy. Never forward it to the currently selected provider.
-    if (!encryptionAvailable()) return { migrated: false };
-    try {
-      if (!value || typeof value !== 'object' || typeof value.apiKey !== 'string' ||
-          !value.apiKey.trim() || value.apiKey.length > 8192 || /[\r\n]/.test(value.apiKey)) return { migrated: false };
+    return serializeCredentials(async () => {
+      if (!value || typeof value !== 'object') throw new Error('连接配置无效');
       const apiBaseUrl = validateEndpoint(value.apiBaseUrl);
       const modelName = shortString(value.modelName, 200)?.trim();
-      if (!modelName) return { migrated: false };
-      const legacy = { apiBaseUrl, modelName, apiKey: value.apiKey.trim() };
-
-      // A pre-existing credential file may be temporarily unreadable. Preserve
-      // it even if the current session cannot report a configured connection.
-      if (!configured() && !fs.existsSync(credentialPath)) {
-        const status = await saveModelConnection({ ...legacy, enabled: false });
-        return { migrated: status.persistent };
+      if (!modelName || typeof value.enabled !== 'boolean' ||
+          (value.apiKey !== undefined && (typeof value.apiKey !== 'string' || value.apiKey.length > 8192 || /[\r\n]/.test(value.apiKey)))) {
+        throw new Error('模型名称、启用状态或凭据格式无效');
       }
-
-      let connections = [];
-      if (fs.existsSync(legacyCredentialPath)) {
-        const archive = JSON.parse(fs.readFileSync(legacyCredentialPath, 'utf8'));
-        if (archive.version !== 1 || typeof archive.encryptedConnection !== 'string') return { migrated: false };
-        const decrypted = JSON.parse(safeStorage.decryptString(Buffer.from(archive.encryptedConnection, 'base64')));
-        if (!Array.isArray(decrypted.connections) || decrypted.connections.some(item => !item ||
-            typeof item.apiBaseUrl !== 'string' || typeof item.modelName !== 'string' || typeof item.apiKey !== 'string')) return { migrated: false };
-        connections = decrypted.connections;
-        if (connections.some(item => item.apiBaseUrl === legacy.apiBaseUrl && item.modelName === legacy.modelName && item.apiKey === legacy.apiKey)) {
-          return { migrated: true };
-        }
-      }
-      const record = {
-        version: 1,
-        encryptedConnection: safeStorage.encryptString(JSON.stringify({ connections: [...connections, legacy] })).toString('base64'),
-      };
-      const temporaryPath = `${legacyCredentialPath}.tmp`;
+      // Changing the endpoint never silently forwards an old provider's key.
+      const apiKey = value.apiKey !== undefined ? value.apiKey.trim()
+        : apiBaseUrl === connection.apiBaseUrl ? connection.apiKey : '';
+      const next = { apiBaseUrl, modelName, enabled: value.enabled, apiKey };
+      if (next.enabled && !apiKey && !LOOPBACKS.has(new URL(apiBaseUrl).hostname)) throw new Error('请先配置 API Key 后启用模型');
+      const record = { version: 1, apiBaseUrl, modelName, enabled: next.enabled };
+      persistent = false;
+      const temporaryPath = `${credentialPath}.tmp-${randomUUID()}`;
       try {
-        fs.mkdirSync(userDataPath, { recursive: true });
-        fs.writeFileSync(temporaryPath, JSON.stringify(record), { mode: 0o600 });
-        fs.renameSync(temporaryPath, legacyCredentialPath);
+        if (apiKey && !encryptionAvailable()) {
+          // Preserve any pre-existing encrypted credential file instead of deleting it when OS encryption is temporarily unavailable.
+          persistent = false;
+        } else {
+          if (apiKey) record.encryptedKey = safeStorage.encryptString(apiKey).toString('base64');
+          fs.mkdirSync(userDataPath, { recursive: true });
+          fs.writeFileSync(temporaryPath, JSON.stringify(record), { mode: 0o600 });
+          fs.renameSync(temporaryPath, credentialPath);
+          persistent = true;
+        }
+      } catch {
+        // A valid key remains session-only if the OS store or filesystem is unavailable.
+        persistent = false;
       } finally {
         try { if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath); } catch {}
       }
-      return { migrated: true };
-    } catch {
-      // Keep the renderer's old key for a later retry. Do not echo source data.
-      return { migrated: false };
-    }
+      connection = next;
+      return modelStatus();
+    });
+  }
+
+  async function clearModelConnection() {
+    return serializeCredentials(async () => {
+      for (const controller of requests.values()) controller.abort();
+      for (const filename of [credentialPath, legacyCredentialPath]) {
+        if (fs.existsSync(filename)) fs.unlinkSync(filename);
+      }
+      try {
+        for (const entry of fs.readdirSync(userDataPath)) {
+          if (entry.startsWith('looma-model-connection.json.tmp') || entry.startsWith('looma-legacy-connection.json.tmp')) {
+            fs.unlinkSync(path.join(userDataPath, entry));
+          }
+        }
+      } catch {}
+      connection = { ...connection, apiKey: '', enabled: false };
+      persistent = false;
+    });
+  }
+
+  async function migrateLegacyConnection(value) {
+    return serializeCredentials(async () => {
+      // Renderer cleanup is permitted only after the legacy secret has a durable,
+      // OS-encrypted copy. Never forward it to the currently selected provider.
+      if (!encryptionAvailable()) return { migrated: false };
+      try {
+        if (!value || typeof value !== 'object' || typeof value.apiKey !== 'string' ||
+            !value.apiKey.trim() || value.apiKey.length > 8192 || /[\r\n]/.test(value.apiKey)) return { migrated: false };
+        const apiBaseUrl = validateEndpoint(value.apiBaseUrl);
+        const modelName = shortString(value.modelName, 200)?.trim();
+        if (!modelName) return { migrated: false };
+        const legacy = { apiBaseUrl, modelName, apiKey: value.apiKey.trim() };
+
+        // A pre-existing credential file may be temporarily unreadable. Preserve
+        // it even if the current session cannot report a configured connection.
+        if (!configured() && !fs.existsSync(credentialPath)) {
+          // Inline save directly here since we are already inside serializeCredentials.
+          const record = {
+            version: 1,
+            apiBaseUrl,
+            modelName,
+            enabled: false,
+            encryptedKey: safeStorage.encryptString(legacy.apiKey).toString('base64'),
+          };
+          const tmp = `${credentialPath}.tmp-${randomUUID()}`;
+          try {
+            fs.mkdirSync(userDataPath, { recursive: true });
+            fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+            fs.renameSync(tmp, credentialPath);
+            connection = { ...legacy, enabled: false };
+            persistent = true;
+            return { migrated: true };
+          } finally {
+            try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+          }
+        }
+
+        let connections = [];
+        if (fs.existsSync(legacyCredentialPath)) {
+          const archive = JSON.parse(fs.readFileSync(legacyCredentialPath, 'utf8'));
+          if (archive.version !== 1 || typeof archive.encryptedConnection !== 'string') return { migrated: false };
+          const decrypted = JSON.parse(safeStorage.decryptString(Buffer.from(archive.encryptedConnection, 'base64')));
+          if (!Array.isArray(decrypted.connections) || decrypted.connections.some(item => !item ||
+              typeof item.apiBaseUrl !== 'string' || typeof item.modelName !== 'string' || typeof item.apiKey !== 'string')) return { migrated: false };
+          connections = decrypted.connections;
+          if (connections.some(item => item.apiBaseUrl === legacy.apiBaseUrl && item.modelName === legacy.modelName && item.apiKey === legacy.apiKey)) {
+            return { migrated: true };
+          }
+        }
+        const record = {
+          version: 1,
+          encryptedConnection: safeStorage.encryptString(JSON.stringify({ connections: [...connections, legacy] })).toString('base64'),
+        };
+        const temporaryPath = `${legacyCredentialPath}.tmp-${randomUUID()}`;
+        try {
+          fs.mkdirSync(userDataPath, { recursive: true });
+          fs.writeFileSync(temporaryPath, JSON.stringify(record), { mode: 0o600 });
+          fs.renameSync(temporaryPath, legacyCredentialPath);
+        } finally {
+          try { if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath); } catch {}
+        }
+        return { migrated: true };
+      } catch {
+        // Keep the renderer's old key for a later retry. Do not echo source data.
+        return { migrated: false };
+      }
+    });
   }
 
   async function proposeModel(value, recall = false, agent = false) {
@@ -375,18 +419,38 @@ function createDesktopServices({ userDataPath, safeStorage, fetchImpl = globalTh
     if (typeof fetcher !== 'function') {
       return { status: 'error', message: '当前环境不支持网络请求' };
     }
+    const MAX_MANIFEST_BYTES = 262144;
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, updateTimeoutMs);
     try {
-      const response = await fetcher(GITHUB_RELEASES_API_URL, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'Looma-Desktop',
-        },
-      });
+      let currentUrl = GITHUB_RELEASES_API_URL;
+      let response;
+      for (let hops = 0; hops <= 2; hops++) {
+        response = await fetcher(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Looma-Desktop',
+          },
+        });
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers?.get?.('location');
+          if (!location || hops === 2) {
+            return { status: 'error', message: '更新源跳转地址不受信任' };
+          }
+          let nextUrl;
+          try { nextUrl = new URL(location, currentUrl); } catch { nextUrl = null; }
+          if (!nextUrl || nextUrl.protocol !== 'https:' || nextUrl.hostname.toLowerCase() !== 'api.github.com') {
+            return { status: 'error', message: '更新源跳转地址不受信任' };
+          }
+          currentUrl = nextUrl.href;
+          continue;
+        }
+        break;
+      }
       if (response.url) {
         let finalUrl;
         try { finalUrl = new URL(response.url); } catch { finalUrl = null; }
@@ -401,10 +465,32 @@ function createDesktopServices({ userDataPath, safeStorage, fetchImpl = globalTh
       if (!response.ok) {
         return { status: 'error', httpStatus: Number(response.status), message: `GitHub 返回 HTTP ${response.status}` };
       }
-      const rawText = typeof response.text === 'function'
-        ? await response.text()
-        : JSON.stringify(await response.json());
-      if (typeof rawText !== 'string' || rawText.length > 262144) {
+      const contentLength = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(contentLength) && contentLength > MAX_MANIFEST_BYTES) {
+        return { status: 'error', message: '版本清单响应超出安全大小限制' };
+      }
+      let rawText;
+      if (typeof response.body?.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_MANIFEST_BYTES) {
+            try { await reader.cancel(); } catch {}
+            return { status: 'error', message: '版本清单响应超出安全大小限制' };
+          }
+          chunks.push(value);
+        }
+        rawText = Buffer.concat(chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+      } else {
+        rawText = typeof response.text === 'function'
+          ? await response.text()
+          : JSON.stringify(await response.json());
+      }
+      if (typeof rawText !== 'string' || Buffer.byteLength(rawText, 'utf8') > MAX_MANIFEST_BYTES) {
         return { status: 'error', message: '版本清单响应超出安全大小限制' };
       }
       const release = sanitizeGitHubRelease(JSON.parse(rawText));

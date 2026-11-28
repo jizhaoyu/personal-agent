@@ -20,26 +20,67 @@ export function TrialInfoModal({ isOpen, onClose, context, buildInfo }: TrialInf
   const [openedAt, setOpenedAt] = useState(Date.now());
   const [previewOpen, setPreviewOpen] = useState(false);
   const preview = useRef<HTMLTextAreaElement>(null);
+  const sheetRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!isOpen) return;
+    const previousActive = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     setOpenedAt(Date.now());
     setReviewed(false);
     setFeedback('');
     setPreviewOpen(false);
     headingRef.current?.focus();
     if (typeof window === 'undefined') return;
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])';
+    const isVisible = (el: HTMLElement) => {
+      if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"]')) return false;
+      if (typeof window.getComputedStyle !== 'function') return true;
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        const st = window.getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab' || typeof document === 'undefined' || !sheetRef.current) return;
+      const scope = sheetRef.current;
+      const focusables = Array.from(scope.querySelectorAll<HTMLElement>(selector)).filter(isVisible);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (event.shiftKey) {
+        if (!current || current === first || !scope.contains(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!current || current === last || !scope.contains(current)) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (previousActive && previousActive.isConnected && typeof previousActive.focus === 'function') {
+        previousActive.focus();
+      }
+    };
   }, [isOpen]);
   useEffect(() => { setReviewed(false); }, [context.mode, context.phase, context.hasError, buildInfo.buildId]);
   if (!isOpen) return null;
@@ -86,7 +127,7 @@ export function TrialInfoModal({ isOpen, onClose, context, buildInfo }: TrialInf
     }
   }
   return <div className="modal-shade" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <section className="trial-info-sheet sheet-shell" role="dialog" aria-modal="true" aria-labelledby="trial-info-title">
+    <section ref={sheetRef} className="trial-info-sheet sheet-shell" role="dialog" aria-modal="true" aria-labelledby="trial-info-title">
       <header className="sheet-header"><div><span className="eyebrow">{t('trial.eyebrow')}</span><h2 id="trial-info-title" tabIndex={-1} ref={headingRef}>{t('trial.title')}</h2></div><button type="button" className="icon-btn" aria-label={t('trial.closeAria')} onClick={onClose}><X size={20}/></button></header>
       <div className="sheet-body">
         <div className="trial-build-summary"><strong>{buildInfo.productVersion}</strong><span>{t('trial.buildPrefix')} {buildInfo.buildId}</span></div>

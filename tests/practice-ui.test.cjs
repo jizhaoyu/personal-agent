@@ -80,6 +80,9 @@ function load(name, react = React, practice = {}) {
   }, { filename });
   return module.exports[name];
 }
+function statelessReact() {
+  return { ...React, useEffect() {}, useState(initial) { return [typeof initial === 'function' ? initial() : initial, () => {}]; }, useRef(value) { return { current: value }; } };
+}
 function harness(practice) {
   const values = []; let stateIndex = 0;
   const react = { ...React, useEffect() {}, useState(initial) { const index = stateIndex++; if (!(index in values)) values[index] = typeof initial === 'function' ? initial() : initial; return [values[index], next => { values[index] = typeof next === 'function' ? next(values[index]) : next; }]; } };
@@ -162,7 +165,7 @@ test('practice modal keeps the draft visible when organizing fails and closes on
 });
 
 test('practice receipt names the temporary boundary and cannot prepare external material or claim notifications', () => {
-  const component = load('ClosureReceipt');
+  const component = load('ClosureReceipt', statelessReact());
   const state = committed(editing());
   let exported = 0;
   const tree = component({ closure: state.closure, source: state.source, event: state.event, engagements: [project], tasks: [task], followUps: [waiting, question], onProject() {}, onContinue() {}, onExport() { exported++; }, onUndo() {}, practice: true });

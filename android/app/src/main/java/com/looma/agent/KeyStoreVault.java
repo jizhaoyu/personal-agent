@@ -23,19 +23,27 @@ public final class KeyStoreVault {
     private static final String KEY_ALIAS = "looma_master_credential_key_v1";
     private static final String TRANSFORMATION = "AES/GCM/NoPadding";
     private static final String PREF_NAME = "looma_secure_vault";
+    private static final String FLAGS_PREF_NAME = "looma_runtime_flags";
 
     private final SharedPreferences prefs;
+    private final SharedPreferences flagsPrefs;
 
     public KeyStoreVault(Context context) {
-        this.prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        Context app = context.getApplicationContext();
+        this.prefs = app.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        this.flagsPrefs = app.getSharedPreferences(FLAGS_PREF_NAME, Context.MODE_PRIVATE);
     }
 
     private SecretKey getOrCreateSecretKey() throws Exception {
         KeyStore keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER);
         keyStore.load(null);
         if (keyStore.containsAlias(KEY_ALIAS)) {
-            KeyStore.SecretKeyEntry entry = (KeyStore.SecretKeyEntry) keyStore.getEntry(KEY_ALIAS, null);
-            return entry.getSecretKey();
+            KeyStore.Entry entry = keyStore.getEntry(KEY_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                SecretKey existing = ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+                if (existing != null) return existing;
+            }
+            keyStore.deleteEntry(KEY_ALIAS);
         }
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER);
         KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
@@ -83,7 +91,16 @@ public final class KeyStoreVault {
     }
 
     public boolean hasApiKey() {
-        return prefs.contains("apiKey_cipher") && prefs.contains("apiKey_iv");
+        if (!prefs.contains("apiKey_cipher") || !prefs.contains("apiKey_iv")) return false;
+        return !readApiKey().trim().isEmpty();
+    }
+
+    public boolean isMemoryModelEnabled() {
+        return flagsPrefs.getBoolean("memoryModelEnabled", false);
+    }
+
+    public void setMemoryModelEnabled(boolean enabled) {
+        flagsPrefs.edit().putBoolean("memoryModelEnabled", enabled).apply();
     }
 
     public String getApiBaseUrl() {

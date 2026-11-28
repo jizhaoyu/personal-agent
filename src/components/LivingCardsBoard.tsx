@@ -136,21 +136,21 @@ function makeLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function useSafeMemo<T>(factory: () => T, deps: readonly unknown[]): T {
+  const internals = (React as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H?: unknown } })
+    .__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (typeof (React as { useMemo?: unknown }).useMemo === 'function' && (!internals || internals.H != null)) {
+    return (React as { useMemo: typeof React.useMemo }).useMemo(factory, deps as React.DependencyList);
+  }
+  return factory();
+}
+
 export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
   mode,
   highlightedCard,
   onCompanionToast,
 }) => {
   const { lang, t } = useI18n();
-  const tr = (key: string, fallback: { zh: string; en: string }, params?: Record<string, string | number>): string => {
-    const resolved = t(key as I18nKey, params);
-    if (resolved !== key) return resolved;
-    const tpl = lang === 'en' ? fallback.en : fallback.zh;
-    if (!params) return tpl;
-    return tpl.replace(/\{([A-Za-z0-9_]+)\}/g, (_, token) =>
-      Object.prototype.hasOwnProperty.call(params, token) ? String(params[token]) : `{${token}}`,
-    );
-  };
 
   const isLife = mode === 'life';
   const cachedLife = isLife ? Repository.getCurrent().partitions.life : null;
@@ -212,6 +212,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
   const [customStepInputs, setCustomStepInputs] = useState<Record<string, string>>({});
   const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
   const [editingCustomValue, setEditingCustomValue] = useState('');
+  const [customError, setCustomError] = useState('');
 
   const mountedRef = useRef(true);
   const activeModeRef = useRef(mode);
@@ -241,10 +242,24 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     return Repository.subscribe(syncCurrentSpace);
   }, [isLife, highlightedCard]);
 
+  // The cache is a bounded page, so this is an explicitly partial budget reference.
+  const totalSpent = useSafeMemo(() => monthlyExpenseTotal(wallet.entries), [wallet.entries]);
+  const budgetUsedPct = boundedProgress(totalSpent, wallet.monthlyBudget);
+  const wishPct = boundedProgress(wallet.wishSaved, wallet.wishTarget);
+  const wishes = wallet.wishes || [];
+  const sortedEntries = useSafeMemo(
+    () => [...wallet.entries].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+    [wallet.entries],
+  );
+  const visibleEntries = useSafeMemo(
+    () => (showAllEntries ? sortedEntries : sortedEntries.slice(0, 6)),
+    [showAllEntries, sortedEntries],
+  );
+
   if (!isLife) {
     return (
       <div className="p-4 rounded-2xl border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-muted)]">
-        {tr('cards.lifeOnlyNotice', { zh: '生活卡片仅在生活空间使用。', en: 'Life Cards are available in Life space.' })}
+        {t('cards.lifeOnlyNotice')}
       </div>
     );
   }
@@ -288,10 +303,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     return persistUpdate(
       () => Repository.saveWalletCard(next),
       () => setWallet(next),
-      tr('cards.quickSaveToastFormatted', {
-        zh: '已记录心愿储蓄 {delta}，当前累计 {saved}。',
-        en: 'Saved {delta} to wish jar; total {saved}.',
-      }, {
+      t('cards.quickSaveToastFormatted', {
         delta: formatBudgetAmount(200, lang),
         saved: formatBudgetAmount(next.wishSaved, lang),
       }),
@@ -302,7 +314,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     e.preventDefault();
     const amount = Number(customSaveInput);
     if (!Number.isFinite(amount) || amount <= 0) {
-      setWalletError(tr('cards.errPositiveAmount', { zh: '请输入大于 0 的金额。', en: 'Enter an amount greater than 0.' }));
+      setWalletError(t('cards.errPositiveAmount'));
       return;
     }
     setWalletError('');
@@ -314,10 +326,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setWallet(next);
         setCustomSaveInput('');
       },
-      tr('cards.depositToast', {
-        zh: '已存入 {amount}，当前累计 {saved}。',
-        en: 'Deposited {amount}; total saved {saved}.',
-      }, {
+      t('cards.depositToast', {
         amount: formatBudgetAmount(rounded, lang),
         saved: formatBudgetAmount(next.wishSaved, lang),
       }),
@@ -328,7 +337,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     e.preventDefault();
     const val = Number(budgetInput);
     if (!Number.isFinite(val) || val < 0) {
-      setWalletError(tr('cards.errBudgetNonNeg', { zh: '月度预算不能为负数。', en: 'Monthly budget cannot be negative.' }));
+      setWalletError(t('cards.errBudgetNonNeg'));
       return;
     }
     setWalletError('');
@@ -339,10 +348,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setWallet(next);
         setEditingBudget(false);
       },
-      tr('cards.budgetUpdatedToast', {
-        zh: '已更新月度预算为 {budget}。',
-        en: 'Updated monthly budget to {budget}.',
-      }, { budget: formatBudgetAmount(next.monthlyBudget, lang) }),
+      t('cards.budgetUpdatedToast', { budget: formatBudgetAmount(next.monthlyBudget, lang) }),
     );
   };
 
@@ -353,15 +359,15 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     const base = normalizeWallet(wallet);
     const saved = wishSavedInput.trim() === '' ? base.wishSaved : Number(wishSavedInput);
     if (!title) {
-      setWalletError(tr('cards.errWishTitleRequired', { zh: '请填写心愿名称。', en: 'Enter a wish title.' }));
+      setWalletError(t('cards.errWishTitleRequired'));
       return;
     }
     if (!Number.isFinite(target) || target <= 0) {
-      setWalletError(tr('cards.errWishTargetPositive', { zh: '目标金额需大于 0。', en: 'Target amount must be greater than 0.' }));
+      setWalletError(t('cards.errWishTargetPositive'));
       return;
     }
     if (!Number.isFinite(saved) || saved < 0) {
-      setWalletError(tr('cards.errWishSavedNonNeg', { zh: '已攒金额不能为负数。', en: 'Saved amount cannot be negative.' }));
+      setWalletError(t('cards.errWishSavedNonNeg'));
       return;
     }
     setWalletError('');
@@ -385,7 +391,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setWallet(next);
         setEditingWish(false);
       },
-      tr('cards.wishUpdatedToast', { zh: '已更新心愿「{title}」。', en: 'Updated wish "{title}".' }, { title }),
+      t('cards.wishUpdatedToast', { title }),
     );
   };
 
@@ -394,11 +400,11 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     const title = newWishTitle.trim();
     const target = Number(newWishTarget);
     if (!title) {
-      setWalletError(tr('cards.errWishTitleRequired', { zh: '请填写心愿名称。', en: 'Enter a wish title.' }));
+      setWalletError(t('cards.errWishTitleRequired'));
       return;
     }
     if (!Number.isFinite(target) || target <= 0) {
-      setWalletError(tr('cards.errWishTargetPositive', { zh: '目标金额需大于 0。', en: 'Target amount must be greater than 0.' }));
+      setWalletError(t('cards.errWishTargetPositive'));
       return;
     }
     setWalletError('');
@@ -433,7 +439,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setNewWishTitle('');
         setNewWishTarget('');
       },
-      tr('cards.wishAddedToast', { zh: '已新增并切换至「{title}」。', en: 'Added and switched to "{title}".' }, { title }),
+      t('cards.wishAddedToast', { title }),
     );
   };
 
@@ -457,7 +463,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setWallet(next);
         setEditingWish(false);
       },
-      tr('cards.wishSwitchedToast', { zh: '已切换当前心愿为「{title}」。', en: 'Switched active wish to "{title}".' }, { title: target.title }),
+      t('cards.wishSwitchedToast', { title: target.title }),
     );
   };
 
@@ -466,11 +472,11 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     const title = entryTitle.trim();
     const amount = Number(entryAmount);
     if (!title) {
-      setWalletError(tr('cards.errEntryTitleRequired', { zh: '请填写账单名称。', en: 'Enter a description.' }));
+      setWalletError(t('cards.errEntryTitleRequired'));
       return;
     }
     if (!Number.isFinite(amount) || amount <= 0) {
-      setWalletError(tr('cards.errPositiveAmount', { zh: '请输入大于 0 的金额。', en: 'Enter an amount greater than 0.' }));
+      setWalletError(t('cards.errPositiveAmount'));
       return;
     }
     setWalletError('');
@@ -497,10 +503,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setEntryTitle('');
         setEntryAmount('');
       },
-      tr('cards.entryAddedToast', {
-        zh: '已记录「{title}」{amount}。',
-        en: 'Recorded "{title}" ({amount}).',
-      }, { title, amount: formatBudgetAmount(rounded, lang) }),
+      t('cards.entryAddedToast', { title, amount: formatBudgetAmount(rounded, lang) }),
     );
   };
 
@@ -527,11 +530,11 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     const title = editingEntryTitle.trim();
     const amount = Number(editingEntryAmount);
     if (!title) {
-      setWalletError(tr('cards.errEntryTitleRequired', { zh: '请填写账单名称。', en: 'Enter a description.' }));
+      setWalletError(t('cards.errEntryTitleRequired'));
       return;
     }
     if (!Number.isFinite(amount) || amount <= 0) {
-      setWalletError(tr('cards.errPositiveAmount', { zh: '请输入大于 0 的金额。', en: 'Enter an amount greater than 0.' }));
+      setWalletError(t('cards.errPositiveAmount'));
       return;
     }
     setWalletError('');
@@ -560,10 +563,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setWallet(next);
         resetEntryEdit();
       },
-      tr('cards.entryUpdatedToast', {
-        zh: '已更新账单「{title}」为 {amount}。',
-        en: 'Updated entry "{title}" to {amount}.',
-      }, { title, amount: formatBudgetAmount(rounded, lang) }),
+      t('cards.entryUpdatedToast', { title, amount: formatBudgetAmount(rounded, lang) }),
     );
   };
 
@@ -598,7 +598,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
             const res = await Repository.transaction(
               'life',
               mutations,
-              { event: true, sourceText: '删除生活账单记录' },
+              { event: true, sourceText: t('cards.deleteEntryAuditSource') },
             );
             if (!res.ok) throw new Error(res.error);
           }
@@ -616,7 +616,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         });
         if (editingEntryId === entry.id) resetEntryEdit();
       },
-      tr('cards.entryDeletedToast', { zh: '已删除账单「{title}」。', en: 'Deleted entry "{title}".' }, { title: entry.title }),
+      t('cards.entryDeletedToast', { title: entry.title }),
     );
   };
 
@@ -632,12 +632,13 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
   };
 
   const openPersonEdit = (p: PersonProfile) => {
+    const listSep = lang === 'en' ? ', ' : '、';
     setAddingPerson(false);
     setEditingPersonId(p.id);
     setPersonName(p.name);
     setPersonRelation(p.relation);
-    setPersonTaboos(p.taboos.join('、'));
-    setPersonPrefs(p.preferences.join('、'));
+    setPersonTaboos(p.taboos.join(listSep));
+    setPersonPrefs(p.preferences.join(listSep));
     setPersonDate(p.nextImportantDate || '');
     setConfirmDeletePersonId(null);
     setPersonError('');
@@ -647,11 +648,11 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     e.preventDefault();
     const name = personName.trim();
     if (!name) {
-      setPersonError(tr('cards.errPersonNameRequired', { zh: '请填写姓名或称呼。', en: 'Enter a name.' }));
+      setPersonError(t('cards.errPersonNameRequired'));
       return;
     }
     setPersonError('');
-    const relation = personRelation.trim() || tr('cards.defaultRelation', { zh: '亲友', en: 'Contact' });
+    const relation = personRelation.trim() || t('cards.defaultRelation');
     const taboos = splitTagList(personTaboos);
     const preferences = splitTagList(personPrefs);
     const cleanDate = personDate.trim();
@@ -675,8 +676,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         resetPersonForm();
       },
       isEdit
-        ? tr('cards.personUpdatedToast', { zh: '已更新「{name}」档案。', en: 'Updated profile for "{name}".' }, { name })
-        : tr('cards.personAddedToast', { zh: '已添加「{name}」档案。', en: 'Added profile for "{name}".' }, { name }),
+        ? t('cards.personUpdatedToast', { name })
+        : t('cards.personAddedToast', { name }),
     );
   };
 
@@ -692,7 +693,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
             const res = await Repository.transaction(
               'life',
               [{ kind: 'person', id: person.id, before, after: null }],
-              { event: true, sourceText: '删除亲友档案' },
+              { event: true, sourceText: t('cards.deletePersonAuditSource') },
             );
             if (!res.ok) throw new Error(res.error);
           }
@@ -702,7 +703,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         setPersons(prev => prev.filter(item => item.id !== person.id));
         if (editingPersonId === person.id) resetPersonForm();
       },
-      tr('cards.personDeletedToast', { zh: '已删除「{name}」档案。', en: 'Deleted profile for "{name}".' }, { name: person.name }),
+      t('cards.personDeletedToast', { name: person.name }),
     );
   };
 
@@ -719,6 +720,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
       ...card,
       metricValue: Math.min(card.metricTarget, card.metricValue + step),
     };
+    setCustomError('');
     return persistUpdate(
       () => Repository.upsert(mode, 'custom', [updated], true),
       () => setCustomCards(previous => previous.map(item => item.id === card.id ? updated : item)),
@@ -727,8 +729,13 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
   };
 
   const handleSetCustomCardValue = (card: CustomLivingCard, rawValue: string) => {
-    const parsed = Number(rawValue);
-    if (!Number.isFinite(parsed) || parsed < 0) return;
+    const trimmed = rawValue.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isFinite(parsed) || parsed < 0) {
+      setCustomError(t('cards.errInvalidCustomValue'));
+      return;
+    }
+    setCustomError('');
     const nextValue = Math.min(card.metricTarget, Math.max(0, Math.round(parsed)));
     const updated: CustomLivingCard = { ...card, metricValue: nextValue };
     return persistUpdate(
@@ -741,14 +748,6 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
     );
   };
 
-  // The cache is a bounded page, so this is an explicitly partial budget reference.
-  const totalSpent = monthlyExpenseTotal(wallet.entries);
-  const budgetUsedPct = boundedProgress(totalSpent, wallet.monthlyBudget);
-  const wishPct = boundedProgress(wallet.wishSaved, wallet.wishTarget);
-  const wishes = wallet.wishes || [];
-  const sortedEntries = [...wallet.entries].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  const visibleEntries = showAllEntries ? sortedEntries : sortedEntries.slice(0, 6);
-
   const renderDeleteConfirm = (prompt: string, onConfirm: () => void, onCancel: () => void) => (
     <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--line-hairline)]">
       <span className="text-xs text-[var(--danger-ink)]">{prompt}</span>
@@ -756,7 +755,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         <button
           type="button"
           onClick={onConfirm}
-          className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg bg-[var(--danger-ink)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+          className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg bg-[var(--danger-ink)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
         >
           {t('common.confirm')}
         </button>
@@ -781,7 +780,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
             onClick={() => setActiveSubTab('wallet')}
             className={`min-h-[var(--touch-target-min,34px)] flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
               activeSubTab === 'wallet'
-                ? 'bg-[var(--accent-primary)] text-[#FFFCF6]'
+                ? 'bg-[var(--accent-primary)] text-[var(--on-accent)]'
                 : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
             }`}
           >
@@ -793,7 +792,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
             onClick={() => setActiveSubTab('relationships')}
             className={`min-h-[var(--touch-target-min,34px)] flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
               activeSubTab === 'relationships'
-                ? 'bg-[var(--accent-primary)] text-[#FFFCF6]'
+                ? 'bg-[var(--accent-primary)] text-[var(--on-accent)]'
                 : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
             }`}
           >
@@ -806,7 +805,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
               onClick={() => setActiveSubTab('custom')}
               className={`min-h-[var(--touch-target-min,34px)] flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 activeSubTab === 'custom'
-                  ? 'bg-[var(--accent-primary)] text-[#FFFCF6]'
+                  ? 'bg-[var(--accent-primary)] text-[var(--on-accent)]'
                   : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
               }`}
             >
@@ -831,7 +830,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                 <button
                   type="button"
                   onClick={() => setWalletError('')}
-                  className="text-xs font-semibold underline cursor-pointer shrink-0"
+                  className="min-h-[var(--touch-target-min,34px)] inline-flex items-center text-xs font-semibold underline cursor-pointer shrink-0"
                 >
                   {t('common.collapse')}
                 </button>
@@ -844,17 +843,14 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                 <span className="font-semibold text-[var(--ink-primary)]">{t('cards.monthlyBudgetHeading')}</span>
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-[var(--accent-primary)] font-bold tabular-nums">
-                    {tr('cards.budgetSummaryFormatted', {
-                      zh: '已支出 {spent} / 预算 {budget}',
-                      en: 'Spent {spent} / Budget {budget}',
-                    }, {
+                    {t('cards.budgetSummaryFormatted', {
                       spent: formatBudgetAmount(Math.round(totalSpent), lang),
                       budget: formatBudgetAmount(wallet.monthlyBudget, lang),
                     })}
                   </span>
                   <button
                     type="button"
-                    aria-label={tr('cards.editBudgetAria', { zh: '编辑月度预算', en: 'Edit monthly budget' })}
+                    aria-label={t('cards.editBudgetAria')}
                     onClick={() => {
                       setEditingBudget(!editingBudget);
                       setBudgetInput(String(wallet.monthlyBudget));
@@ -875,10 +871,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
               </div>
 
               <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                {tr('cards.recentWindowHint', {
-                  zh: '按最近 {count} 条已加载流水统计',
-                  en: 'Based on the latest {count} loaded entries',
-                }, { count: wallet.entries.length })}
+                {t('cards.recentWindowHint', { count: wallet.entries.length })}
               </p>
 
               {editingBudget && (
@@ -887,7 +880,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     type="number"
                     min={0}
                     step="any"
-                    aria-label={tr('cards.budgetInputAria', { zh: '月度预算金额', en: 'Monthly budget amount' })}
+                    aria-label={t('cards.budgetInputAria')}
                     value={budgetInput}
                     onChange={e => setBudgetInput(e.target.value)}
                     style={{ width: '120px' }}
@@ -895,7 +888,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   />
                   <button
                     type="submit"
-                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                   >
                     {t('common.save')}
                   </button>
@@ -921,7 +914,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       onClick={() => handleSwitchWish(w.id)}
                       className={`min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition-colors ${
                         w.id === wallet.activeWishId
-                          ? 'bg-[var(--accent-primary)] text-[#FFFCF6] border-[var(--accent-primary)]'
+                          ? 'bg-[var(--accent-primary)] text-[var(--on-accent)] border-[var(--accent-primary)]'
                           : 'bg-[var(--surface-card)] text-[var(--ink-primary)] border-[var(--line-hairline)] hover:bg-[var(--surface-hover)]'
                       }`}
                     >
@@ -939,15 +932,12 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   </div>
                   <div className="w-full h-2 bg-[var(--surface-card)] border border-[var(--line-hairline)] rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-[#2B6B43] transition-all duration-500"
+                      className="h-full bg-[var(--positive-ink)] transition-all duration-500"
                       style={{ width: `${wishPct}%` }}
                     />
                   </div>
                   <span className="text-xs text-[var(--ink-muted)] block tabular-nums">
-                    {tr('cards.wishSavedFormatted', {
-                      zh: '已攒 {saved} / 目标 {target}',
-                      en: 'Saved {saved} / Target {target}',
-                    }, {
+                    {t('cards.wishSavedFormatted', {
                       saved: formatBudgetAmount(wallet.wishSaved, lang),
                       target: formatBudgetAmount(wallet.wishTarget, lang),
                     })}
@@ -958,13 +948,13 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <button
                     type="button"
                     onClick={handleQuickSaveWish}
-                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                   >
                     {t('cards.quickSaveBtn')}
                   </button>
                   <button
                     type="button"
-                    aria-label={tr('cards.editWishAria', { zh: '编辑当前心愿', en: 'Edit active wish' })}
+                    aria-label={t('cards.editWishAria')}
                     onClick={() => {
                       setEditingWish(!editingWish);
                       setAddingWish(false);
@@ -987,8 +977,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     type="number"
                     min={0.01}
                     step="any"
-                    aria-label={tr('cards.customDepositAria', { zh: '自定义存入金额', en: 'Custom deposit amount' })}
-                    placeholder={tr('cards.customDepositPlaceholder', { zh: '自定义金额', en: 'Amount' })}
+                    aria-label={t('cards.customDepositAria')}
+                    placeholder={t('cards.customDepositPlaceholder')}
                     value={customSaveInput}
                     onChange={e => setCustomSaveInput(e.target.value)}
                     style={{ width: '110px' }}
@@ -998,7 +988,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     type="submit"
                     className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg bg-[var(--surface-card)] border border-[var(--line-hairline)] text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
                   >
-                    {tr('cards.depositBtn', { zh: '+ 存入', en: '+ Deposit' })}
+                    {t('cards.depositBtn')}
                   </button>
                 </form>
 
@@ -1012,7 +1002,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] cursor-pointer flex items-center gap-1"
                 >
                   <Plus size={12} aria-hidden="true" />
-                  <span>{tr('cards.newWishBtn', { zh: '新心愿', en: 'New Wish' })}</span>
+                  <span>{t('cards.newWishBtn')}</span>
                 </button>
               </div>
 
@@ -1021,8 +1011,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <input
                     type="text"
                     maxLength={40}
-                    aria-label={tr('cards.wishTitleInputAria', { zh: '心愿名称', en: 'Wish title' })}
-                    placeholder={tr('cards.wishTitlePlaceholder', { zh: '心愿名称', en: 'Wish title' })}
+                    aria-label={t('cards.wishTitleInputAria')}
+                    placeholder={t('cards.wishTitlePlaceholder')}
                     value={wishTitleInput}
                     onChange={e => setWishTitleInput(e.target.value)}
                     className="flex-1 min-w-[120px] min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1031,8 +1021,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     type="number"
                     min={0}
                     step="any"
-                    aria-label={tr('cards.wishSavedInputAria', { zh: '心愿已攒金额', en: 'Wish saved amount' })}
-                    placeholder={tr('cards.wishSavedPlaceholder', { zh: '已攒金额', en: 'Saved' })}
+                    aria-label={t('cards.wishSavedInputAria')}
+                    placeholder={t('cards.wishSavedPlaceholder')}
                     value={wishSavedInput}
                     onChange={e => setWishSavedInput(e.target.value)}
                     style={{ width: '100px' }}
@@ -1042,8 +1032,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     type="number"
                     min={1}
                     step="any"
-                    aria-label={tr('cards.wishTargetInputAria', { zh: '心愿目标金额', en: 'Wish target amount' })}
-                    placeholder={tr('cards.wishTargetPlaceholder', { zh: '目标金额', en: 'Target' })}
+                    aria-label={t('cards.wishTargetInputAria')}
+                    placeholder={t('cards.wishTargetPlaceholder')}
                     value={wishTargetInput}
                     onChange={e => setWishTargetInput(e.target.value)}
                     style={{ width: '100px' }}
@@ -1051,7 +1041,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   />
                   <button
                     type="submit"
-                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                   >
                     {t('common.save')}
                   </button>
@@ -1070,8 +1060,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <input
                     type="text"
                     maxLength={40}
-                    aria-label={tr('cards.newWishTitleAria', { zh: '新心愿名称', en: 'New wish title' })}
-                    placeholder={tr('cards.newWishTitlePlaceholder', { zh: '想攒什么？（如：旅行基金）', en: 'Wish name (e.g. Trip fund)' })}
+                    aria-label={t('cards.newWishTitleAria')}
+                    placeholder={t('cards.newWishTitlePlaceholder')}
                     value={newWishTitle}
                     onChange={e => setNewWishTitle(e.target.value)}
                     className="flex-1 min-w-[130px] min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1080,8 +1070,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     type="number"
                     min={1}
                     step="any"
-                    aria-label={tr('cards.newWishTargetAria', { zh: '新心愿目标金额', en: 'New wish target amount' })}
-                    placeholder={tr('cards.wishTargetPlaceholder', { zh: '目标金额', en: 'Target' })}
+                    aria-label={t('cards.newWishTargetAria')}
+                    placeholder={t('cards.wishTargetPlaceholder')}
                     value={newWishTarget}
                     onChange={e => setNewWishTarget(e.target.value)}
                     style={{ width: '110px' }}
@@ -1089,9 +1079,9 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   />
                   <button
                     type="submit"
-                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                   >
-                    {tr('cards.createWishBtn', { zh: '创建并切换', en: 'Create & Switch' })}
+                    {t('cards.createWishBtn')}
                   </button>
                 </form>
               )}
@@ -1110,7 +1100,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--bg-paper)] text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] cursor-pointer flex items-center gap-1"
                 >
                   <Plus size={12} aria-hidden="true" />
-                  <span>{tr('cards.addEntryToggleBtn', { zh: '记一笔', en: 'Add Entry' })}</span>
+                  <span>{t('cards.addEntryToggleBtn')}</span>
                 </button>
               </div>
 
@@ -1120,8 +1110,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     <input
                       type="text"
                       maxLength={40}
-                      aria-label={tr('cards.entryTitleAria', { zh: '账单名称', en: 'Entry title' })}
-                      placeholder={tr('cards.entryTitlePlaceholder', { zh: '例如：午饭 / 咖啡 / 工资', en: 'e.g. Lunch / Coffee / Salary' })}
+                      aria-label={t('cards.entryTitleAria')}
+                      placeholder={t('cards.entryTitlePlaceholder')}
                       value={entryTitle}
                       onChange={e => setEntryTitle(e.target.value)}
                       className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1130,8 +1120,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       type="number"
                       min={0.01}
                       step="any"
-                      aria-label={tr('cards.entryAmountAria', { zh: '账单金额', en: 'Entry amount' })}
-                      placeholder={tr('cards.entryAmountPlaceholder', { zh: '金额', en: 'Amount' })}
+                      aria-label={t('cards.entryAmountAria')}
+                      placeholder={t('cards.entryAmountPlaceholder')}
                       value={entryAmount}
                       onChange={e => setEntryAmount(e.target.value)}
                       className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)] tabular-nums"
@@ -1140,19 +1130,19 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <select
-                        aria-label={tr('cards.entryTypeAria', { zh: '账单类型', en: 'Entry type' })}
+                        aria-label={t('cards.entryTypeAria')}
                         value={entryType}
                         onChange={e => setEntryType(e.target.value as ExpenseEntry['type'])}
                         style={{ width: 'auto' }}
                         className="min-h-[var(--touch-target-min,34px)] px-2 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
                       >
-                        <option value="expense">{tr('cards.entryTypeExpense', { zh: '支出', en: 'Expense' })}</option>
-                        <option value="saving">{tr('cards.entryTypeSaving', { zh: '储蓄', en: 'Saving' })}</option>
-                        <option value="income">{tr('cards.entryTypeIncome', { zh: '收入', en: 'Income' })}</option>
+                        <option value="expense">{t('cards.entryTypeExpense')}</option>
+                        <option value="saving">{t('cards.entryTypeSaving')}</option>
+                        <option value="income">{t('cards.entryTypeIncome')}</option>
                       </select>
                       {entryType === 'expense' && (
                         <select
-                          aria-label={tr('cards.entryCategoryAria', { zh: '账单分类', en: 'Category' })}
+                          aria-label={t('cards.entryCategoryAria')}
                           value={entryCategory}
                           onChange={e => setEntryCategory(e.target.value as ExpenseEntry['category'])}
                           style={{ width: 'auto' }}
@@ -1167,7 +1157,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="submit"
-                        className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                        className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                       >
                         {t('common.save')}
                       </button>
@@ -1186,13 +1176,10 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
               {wallet.entries.length === 0 ? (
                 <div className="p-4 rounded-xl border border-dashed border-[var(--line-hairline)] bg-[var(--bg-paper)] text-center space-y-2">
                   <p className="text-xs font-semibold text-[var(--ink-primary)]">
-                    {tr('cards.emptyEntriesTitle', { zh: '还没有生活账单记录', en: 'No ledger entries yet' })}
+                    {t('cards.emptyEntriesTitle')}
                   </p>
                   <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                    {tr('cards.emptyEntriesHint', {
-                      zh: '在「随口说」里说“今天花了35吃午饭”，或点上方「记一笔」手动添加。',
-                      en: 'Mention spending/savings in Quick Note, or click "Add Entry" above.',
-                    })}
+                    {t('cards.emptyEntriesHint')}
                   </p>
                 </div>
               ) : (
@@ -1216,14 +1203,14 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                           <div className="flex items-center gap-1 shrink-0">
                             <span
                               className={`font-mono font-semibold tabular-nums mr-0.5 ${
-                                isPositive ? 'text-[#215936]' : 'text-[var(--ink-primary)]'
+                                isPositive ? 'text-[var(--positive-hover)]' : 'text-[var(--ink-primary)]'
                               }`}
                             >
                               {isPositive ? `+${formatBudgetAmount(item.amount, lang)}` : `-${formatBudgetAmount(item.amount, lang)}`}
                             </span>
                             <button
                               type="button"
-                              aria-label={tr('cards.editEntryAria', { zh: '编辑记录 {title}', en: 'Edit entry {title}' }, { title: item.title })}
+                              aria-label={t('cards.editEntryAria', { title: item.title })}
                               onClick={() => (isEditingItem ? resetEntryEdit() : openEntryEdit(item))}
                               className="min-h-[var(--touch-target-min,34px)] min-w-[var(--touch-target-min,34px)] p-1.5 rounded-lg text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] flex items-center justify-center cursor-pointer"
                             >
@@ -1231,7 +1218,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                             </button>
                             <button
                               type="button"
-                              aria-label={tr('cards.deleteEntryAria', { zh: '删除记录 {title}', en: 'Delete entry {title}' }, { title: item.title })}
+                              aria-label={t('cards.deleteEntryAria', { title: item.title })}
                               onClick={() => {
                                 if (isEditingItem) resetEntryEdit();
                                 setConfirmDeleteEntryId(isConfirming ? null : item.id);
@@ -1251,8 +1238,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                               <input
                                 type="text"
                                 maxLength={40}
-                                aria-label={tr('cards.entryTitleAria', { zh: '账单名称', en: 'Entry title' })}
-                                placeholder={tr('cards.entryTitlePlaceholder', { zh: '例如：午饭 / 咖啡 / 工资', en: 'e.g. Lunch / Coffee / Salary' })}
+                                aria-label={t('cards.entryTitleAria')}
+                                placeholder={t('cards.entryTitlePlaceholder')}
                                 value={editingEntryTitle}
                                 onChange={e => setEditingEntryTitle(e.target.value)}
                                 className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1261,8 +1248,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                                 type="number"
                                 min={0.01}
                                 step="any"
-                                aria-label={tr('cards.entryAmountAria', { zh: '账单金额', en: 'Entry amount' })}
-                                placeholder={tr('cards.entryAmountPlaceholder', { zh: '金额', en: 'Amount' })}
+                                aria-label={t('cards.entryAmountAria')}
+                                placeholder={t('cards.entryAmountPlaceholder')}
                                 value={editingEntryAmount}
                                 onChange={e => setEditingEntryAmount(e.target.value)}
                                 className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)] tabular-nums"
@@ -1271,19 +1258,19 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="flex flex-wrap items-center gap-2">
                                 <select
-                                  aria-label={tr('cards.entryTypeAria', { zh: '账单类型', en: 'Entry type' })}
+                                  aria-label={t('cards.entryTypeAria')}
                                   value={editingEntryType}
                                   onChange={e => setEditingEntryType(e.target.value as ExpenseEntry['type'])}
                                   style={{ width: 'auto' }}
                                   className="min-h-[var(--touch-target-min,34px)] px-2 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
                                 >
-                                  <option value="expense">{tr('cards.entryTypeExpense', { zh: '支出', en: 'Expense' })}</option>
-                                  <option value="saving">{tr('cards.entryTypeSaving', { zh: '储蓄', en: 'Saving' })}</option>
-                                  <option value="income">{tr('cards.entryTypeIncome', { zh: '收入', en: 'Income' })}</option>
+                                  <option value="expense">{t('cards.entryTypeExpense')}</option>
+                                  <option value="saving">{t('cards.entryTypeSaving')}</option>
+                                  <option value="income">{t('cards.entryTypeIncome')}</option>
                                 </select>
                                 {editingEntryType === 'expense' && (
                                   <select
-                                    aria-label={tr('cards.entryCategoryAria', { zh: '账单分类', en: 'Category' })}
+                                    aria-label={t('cards.entryCategoryAria')}
                                     value={editingEntryCategory}
                                     onChange={e => setEditingEntryCategory(e.target.value as ExpenseEntry['category'])}
                                     style={{ width: 'auto' }}
@@ -1298,7 +1285,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="submit"
-                                  className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                                  className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                                 >
                                   {t('common.save')}
                                 </button>
@@ -1314,7 +1301,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                           </form>
                         )}
                         {isConfirming && renderDeleteConfirm(
-                          tr('cards.confirmDeleteEntryPrompt', { zh: '确认删除这条流水？', en: 'Delete this entry?' }),
+                          t('cards.confirmDeleteEntryPrompt'),
                           () => handleDeleteEntry(item),
                           () => setConfirmDeleteEntryId(null),
                         )}
@@ -1328,11 +1315,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       className="w-full min-h-[var(--touch-target-min,34px)] py-1.5 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
                     >
                       {showAllEntries
-                        ? tr('cards.collapseEntriesBtn', { zh: '收起部分流水', en: 'Show fewer' })
-                        : tr('cards.showAllEntriesBtn', {
-                            zh: '查看全部 ({count})',
-                            en: 'View all ({count})',
-                          }, { count: wallet.entries.length })}
+                        ? t('cards.collapseEntriesBtn')
+                        : t('cards.showAllEntriesBtn', { count: wallet.entries.length })}
                     </button>
                   )}
                 </>
@@ -1346,7 +1330,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--ink-muted)]">
-                {tr('cards.personsCountLabel', { zh: '亲友档案 ({count})', en: 'Contacts ({count})' }, { count: persons.length })}
+                {t('cards.personsCountLabel', { count: persons.length })}
               </span>
               <button
                 type="button"
@@ -1361,7 +1345,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                 className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--bg-paper)] text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] cursor-pointer flex items-center gap-1"
               >
                 <Plus size={12} aria-hidden="true" />
-                <span>{tr('cards.addPersonBtn', { zh: '添加亲友', en: 'Add Contact' })}</span>
+                <span>{t('cards.addPersonBtn')}</span>
               </button>
             </div>
 
@@ -1377,8 +1361,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <input
                     type="text"
                     maxLength={40}
-                    aria-label={tr('cards.personNameAria', { zh: '亲友姓名或称呼', en: 'Contact name' })}
-                    placeholder={tr('cards.personNamePlaceholder', { zh: '姓名 / 称呼（如：妈妈）', en: 'Name (e.g. Mom)' })}
+                    aria-label={t('cards.personNameAria')}
+                    placeholder={t('cards.personNamePlaceholder')}
                     value={personName}
                     onChange={e => setPersonName(e.target.value)}
                     className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1386,8 +1370,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <input
                     type="text"
                     maxLength={24}
-                    aria-label={tr('cards.personRelationAria', { zh: '关系标签', en: 'Relation' })}
-                    placeholder={tr('cards.personRelationPlaceholder', { zh: '关系（如：家人 / 朋友）', en: 'Relation (e.g. Family)' })}
+                    aria-label={t('cards.personRelationAria')}
+                    placeholder={t('cards.personRelationPlaceholder')}
                     value={personRelation}
                     onChange={e => setPersonRelation(e.target.value)}
                     className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1395,16 +1379,16 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                 </div>
                 <input
                   type="text"
-                  aria-label={tr('cards.personTaboosAria', { zh: '忌口或雷区', en: 'Avoid / taboos' })}
-                  placeholder={tr('cards.personTaboosPlaceholder', { zh: '忌口 / 雷区（顿号或逗号分隔）', en: 'Avoid / taboos (comma-separated)' })}
+                  aria-label={t('cards.personTaboosAria')}
+                  placeholder={t('cards.personTaboosPlaceholder')}
                   value={personTaboos}
                   onChange={e => setPersonTaboos(e.target.value)}
                   className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
                 />
                 <input
                   type="text"
-                  aria-label={tr('cards.personPrefsAria', { zh: '喜好或心愿', en: 'Likes / preferences' })}
-                  placeholder={tr('cards.personPrefsPlaceholder', { zh: '喜好 / 心愿（顿号或逗号分隔）', en: 'Likes / gifts (comma-separated)' })}
+                  aria-label={t('cards.personPrefsAria')}
+                  placeholder={t('cards.personPrefsPlaceholder')}
                   value={personPrefs}
                   onChange={e => setPersonPrefs(e.target.value)}
                   className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1413,8 +1397,8 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <input
                     type="text"
                     maxLength={40}
-                    aria-label={tr('cards.personDateAria', { zh: '重要日期或生日', en: 'Birthday or key date' })}
-                    placeholder={tr('cards.personDatePlaceholder', { zh: '重要日期（如：6月12日 生日）', en: 'Key date (e.g. Jun 12 Birthday)' })}
+                    aria-label={t('cards.personDateAria')}
+                    placeholder={t('cards.personDatePlaceholder')}
                     value={personDate}
                     onChange={e => setPersonDate(e.target.value)}
                     className="flex-1 min-w-[140px] min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)]"
@@ -1422,7 +1406,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="submit"
-                      className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                      className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                     >
                       {t('common.save')}
                     </button>
@@ -1441,13 +1425,10 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
             {persons.length === 0 ? (
               <div className="p-4 rounded-xl border border-dashed border-[var(--line-hairline)] bg-[var(--bg-paper)] text-center space-y-2">
                 <p className="text-xs font-semibold text-[var(--ink-primary)]">
-                  {tr('cards.emptyPersonsTitle', { zh: '还没有记录亲友档案', en: 'No contact notes yet' })}
+                  {t('cards.emptyPersonsTitle')}
                 </p>
                 <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                  {tr('cards.emptyPersonsHint', {
-                    zh: '在「随口说」里说“妈妈不吃香菜，喜欢白茶”，或点击右上角「添加亲友」。',
-                    en: 'Mention preferences in Quick Note (e.g. "Mom dislikes cilantro"), or click "Add Contact".',
-                  })}
+                  {t('cards.emptyPersonsHint')}
                 </p>
               </div>
             ) : (
@@ -1475,7 +1456,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          aria-label={tr('cards.editPersonAria', { zh: '编辑 {name}', en: 'Edit {name}' }, { name: p.name })}
+                          aria-label={t('cards.editPersonAria', { name: p.name })}
                           onClick={() => openPersonEdit(p)}
                           className="min-h-[var(--touch-target-min,34px)] min-w-[var(--touch-target-min,34px)] p-1.5 rounded-lg text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] flex items-center justify-center cursor-pointer"
                         >
@@ -1483,7 +1464,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                         </button>
                         <button
                           type="button"
-                          aria-label={tr('cards.deletePersonAria', { zh: '删除 {name}', en: 'Delete {name}' }, { name: p.name })}
+                          aria-label={t('cards.deletePersonAria', { name: p.name })}
                           onClick={() => setConfirmDeletePersonId(isConfirming ? null : p.id)}
                           className="min-h-[var(--touch-target-min,34px)] min-w-[var(--touch-target-min,34px)] p-1.5 rounded-lg text-[var(--ink-muted)] hover:text-[var(--danger-ink)] hover:bg-[var(--danger-soft)] flex items-center justify-center cursor-pointer"
                         >
@@ -1505,11 +1486,11 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
 
                     {p.preferences.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 items-center text-xs">
-                        <span className="text-[#215936] font-semibold">{t('cards.preferencesLabel')}</span>
+                        <span className="text-[var(--positive-hover)] font-semibold">{t('cards.preferencesLabel')}</span>
                         {p.preferences.map((pref, i) => (
                           <span
                             key={i}
-                            className="px-2 py-0.5 rounded bg-[#EDF5EE] text-[#215936] border border-[#B7D3BF]"
+                            className="px-2 py-0.5 rounded bg-[var(--positive-soft)] text-[var(--positive-hover)] border border-[var(--positive-line)]"
                           >
                             {pref}
                           </span>
@@ -1518,7 +1499,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                     )}
 
                     {isConfirming && renderDeleteConfirm(
-                      tr('cards.confirmDeletePersonPrompt', { zh: '确认删除「{name}」档案？', en: 'Delete "{name}"?' }, { name: p.name }),
+                      t('cards.confirmDeletePersonPrompt', { name: p.name }),
                       () => handleDeletePerson(p),
                       () => setConfirmDeletePersonId(null),
                     )}
@@ -1532,6 +1513,21 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
         {/* ==================== 3: 自定义活体卡 ==================== */}
         {activeSubTab === 'custom' && (
           <div className="space-y-3">
+            {customError && (
+              <div
+                className="px-3 py-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-soft)] text-xs text-[var(--danger-ink)] flex items-center justify-between gap-2"
+                role="alert"
+              >
+                <span>{customError}</span>
+                <button
+                  type="button"
+                  onClick={() => setCustomError('')}
+                  className="min-h-[var(--touch-target-min,34px)] inline-flex items-center text-xs font-semibold underline cursor-pointer shrink-0"
+                >
+                  {t('common.collapse')}
+                </button>
+              </div>
+            )}
             {customCards.map((c) => {
               const pct = boundedProgress(c.metricValue, c.metricTarget);
               const stepText = customStepInputs[c.id] ?? '10';
@@ -1552,8 +1548,9 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       </span>
                       <button
                         type="button"
-                        aria-label={tr('cards.editCustomValueAria', { zh: '直接设置 {title} 数值', en: 'Set value for {title}' }, { title: c.title })}
+                        aria-label={t('cards.editCustomValueAria', { title: c.title })}
                         onClick={() => {
+                          setCustomError('');
                           if (isEditingVal) {
                             setEditingCustomId(null);
                           } else {
@@ -1578,23 +1575,29 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                         type="number"
                         min={0}
                         max={c.metricTarget}
-                        aria-label={tr('cards.customDirectInputAria', { zh: '当前进度值', en: 'Current progress value' })}
+                        aria-label={t('cards.customDirectInputAria')}
                         value={editingCustomValue}
-                        onChange={e => setEditingCustomValue(e.target.value)}
+                        onChange={e => {
+                          setEditingCustomValue(e.target.value);
+                          if (customError) setCustomError('');
+                        }}
                         style={{ width: '110px' }}
                         className="min-h-[var(--touch-target-min,34px)] px-2 py-1 rounded-lg border border-[var(--line-hairline)] bg-[var(--surface-card)] text-xs text-[var(--ink-primary)] tabular-nums"
                       />
                       <button
                         type="button"
                         onClick={() => handleSetCustomCardValue(c, editingCustomValue)}
-                        className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg bg-[var(--accent-primary)] text-[#FFFCF6] text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+                        className="min-h-[var(--touch-target-min,34px)] px-2.5 py-1 rounded-lg bg-[var(--accent-primary)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
                       >
                         <Check size={12} aria-hidden="true" />
                         <span>{t('common.save')}</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => setEditingCustomId(null)}
+                        onClick={() => {
+                          setEditingCustomId(null);
+                          setCustomError('');
+                        }}
                         className="min-h-[var(--touch-target-min,34px)] px-2 py-1 rounded-lg text-xs text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] cursor-pointer inline-flex items-center gap-1"
                       >
                         <X size={12} aria-hidden="true" />
@@ -1621,7 +1624,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       <input
                         type="number"
                         min={1}
-                        aria-label={tr('cards.customStepAria', { zh: '自定义步长', en: 'Custom step' })}
+                        aria-label={t('cards.customStepAria')}
                         value={stepText}
                         onChange={(e) => setCustomStepInputs(prev => ({ ...prev, [c.id]: e.target.value }))}
                         onBlur={() => {
@@ -1634,7 +1637,7 @@ export const LivingCardsBoard: React.FC<LivingCardsBoardProps> = ({
                       <button
                         type="button"
                         onClick={() => handleAdvanceCustomCard(c, stepValue)}
-                        className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold cursor-pointer"
+                        className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold cursor-pointer"
                       >
                         {t('cards.customAdvanceBtn')}
                       </button>

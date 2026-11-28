@@ -9,7 +9,7 @@ import {
   Clock,
 } from 'lucide-react';
 import type { Message, AppSettings, WorkspaceMode, StateMutationReceipt, TodoRecord } from '../types';
-import { useI18n, type I18nKey } from '../i18n';
+import { useI18n } from '../i18n';
 import { Character } from './Companion';
 
 interface ChatPillProps {
@@ -66,26 +66,22 @@ export const ChatPill: React.FC<ChatPillProps> = ({
   onOpenTodos,
 }) => {
   const { lang, t } = useI18n();
-  const tr = (key: string, fallback: { zh: string; en: string }, params?: Record<string, string | number>): string => {
-    const resolved = t(key as I18nKey, params);
-    if (resolved !== key) return resolved;
-    const tpl = lang === 'en' ? fallback.en : fallback.zh;
-    if (!params) return tpl;
-    return tpl.replace(/\{([A-Za-z0-9_]+)\}/g, (_, token) =>
-      Object.prototype.hasOwnProperty.call(params, token) ? String(params[token]) : `{${token}}`,
-    );
-  };
 
-  const [localInput, setLocalInput] = useState('');
+  const [localInput, setLocalInput] = useState(() => draftText ?? '');
   const [todoConfirmed, setTodoConfirmed] = useState(false);
   const [todoFading, setTodoFading] = useState(false);
   const [todoBusy, setTodoBusy] = useState(false);
   const [quickDueAt, setQuickDueAt] = useState('');
   const [todoTimeError, setTodoTimeError] = useState('');
 
-  const inputText = draftText ?? localInput;
+  const inputText = localInput;
   const latestInput = useRef(inputText);
   latestInput.current = inputText;
+  const prevDraftPropRef = useRef(draftText);
+  const draftDirtyRef = useRef(false);
+  const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onDraftTextChangeRef = useRef(onDraftTextChange);
+  onDraftTextChangeRef.current = onDraftTextChange;
   const sending = useRef(false);
   const composing = useRef(false);
   const mountedRef = useRef(true);
@@ -96,10 +92,45 @@ export const ChatPill: React.FC<ChatPillProps> = ({
   const [sendPending, setSendPending] = useState(false);
   const [sendError, setSendError] = useState('');
 
+  const clearDraftTimer = () => {
+    if (draftFlushTimerRef.current !== null && typeof clearTimeout === 'function') {
+      clearTimeout(draftFlushTimerRef.current);
+      draftFlushTimerRef.current = null;
+    }
+  };
+
+  const flushDraftSync = (expectedText?: string) => {
+    clearDraftTimer();
+    if (!onDraftTextChangeRef.current) return;
+    if (expectedText !== undefined || draftDirtyRef.current) {
+      draftDirtyRef.current = false;
+      onDraftTextChangeRef.current(latestInput.current, expectedText);
+    }
+  };
+
   const setInputText = (value: string, expectedText?: string) => {
+    if (expectedText !== undefined && latestInput.current !== expectedText) return;
+    clearDraftTimer();
     latestInput.current = value;
-    if (onDraftTextChange) onDraftTextChange(value, expectedText);
-    else setLocalInput(value);
+    setLocalInput(value);
+    if (!onDraftTextChangeRef.current) return;
+    if (expectedText !== undefined || value === '') {
+      draftDirtyRef.current = false;
+      onDraftTextChangeRef.current(value, expectedText);
+      return;
+    }
+    draftDirtyRef.current = true;
+    if (typeof setTimeout === 'function') {
+      draftFlushTimerRef.current = setTimeout(() => {
+        draftFlushTimerRef.current = null;
+        if (!draftDirtyRef.current) return;
+        draftDirtyRef.current = false;
+        onDraftTextChangeRef.current?.(latestInput.current);
+      }, 300);
+    } else {
+      draftDirtyRef.current = false;
+      onDraftTextChangeRef.current(value);
+    }
   };
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -123,10 +154,32 @@ export const ChatPill: React.FC<ChatPillProps> = ({
   };
 
   useEffect(() => {
+    if (draftText !== prevDraftPropRef.current) {
+      prevDraftPropRef.current = draftText;
+      if (draftText !== undefined && draftText !== latestInput.current) {
+        clearDraftTimer();
+        draftDirtyRef.current = false;
+        latestInput.current = draftText;
+        setLocalInput(draftText);
+      }
+    }
+  }, [draftText]);
+
+  useEffect(() => {
     mountedRef.current = true;
+    const handlePageHide = () => flushDraftSync();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', handlePageHide);
+      window.addEventListener('beforeunload', handlePageHide);
+    }
     return () => {
       mountedRef.current = false;
+      flushDraftSync();
       clearTodoTimers();
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('pagehide', handlePageHide);
+        window.removeEventListener('beforeunload', handlePageHide);
+      }
     };
   }, []);
 
@@ -144,12 +197,19 @@ export const ChatPill: React.FC<ChatPillProps> = ({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el || typeof el.style !== 'object') return;
-    el.style.height = 'auto';
-    if (el.scrollHeight > 0) {
-      const nextHeight = Math.min(Math.max(el.scrollHeight, 24), 120);
-      el.style.height = `${nextHeight}px`;
-      el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
+    const resize = () => {
+      el.style.height = 'auto';
+      if (el.scrollHeight > 0) {
+        const nextHeight = Math.min(Math.max(el.scrollHeight, 24), 120);
+        el.style.height = `${nextHeight}px`;
+        el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
+      }
+    };
+    if (typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function') {
+      const rafId = requestAnimationFrame(resize);
+      return () => cancelAnimationFrame(rafId);
     }
+    resize();
   }, [inputText]);
 
   useEffect(() => {
@@ -180,10 +240,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
     if (pendingTodo.needsTime && quickDueAt.trim()) {
       const ms = parseLocalDateTimeMs(quickDueAt);
       if (!Number.isFinite(ms) || ms <= Date.now()) {
-        setTodoTimeError(tr('lifeChat.todoTimePastError', {
-          zh: '请选择未来的日期和时间',
-          en: 'Pick a future date and time',
-        }));
+        setTodoTimeError(t('lifeChat.todoTimePastError'));
         return;
       }
       todoToApprove = {
@@ -231,6 +288,8 @@ export const ChatPill: React.FC<ChatPillProps> = ({
   const handleSend = async () => {
     if (!inputText.trim() || isLoading || sending.current || composing.current) return;
     const original = inputText;
+    // Ensure parent draft state matches `original` before async send so post-send clear passes expectedText guard.
+    flushDraftSync();
     forceScrollBottomRef.current = true;
     sending.current = true;
     setSendPending(true);
@@ -265,10 +324,10 @@ export const ChatPill: React.FC<ChatPillProps> = ({
   };
 
   const examplePills = [
-    tr('lifeChat.examplePillExpense', { zh: '今天花了35吃午饭', en: 'Spent 35 on lunch today' }),
-    tr('lifeChat.examplePillSaving', { zh: '今天攒了200块', en: 'Saved 200 today' }),
-    tr('lifeChat.examplePillTodo', { zh: '明天下午3点提醒我取快递', en: 'Remind me tomorrow at 3 PM to pick up package' }),
-    tr('lifeChat.examplePillPerson', { zh: '妈妈不吃香菜', en: 'Mom dislikes cilantro' }),
+    t('lifeChat.examplePillExpense'),
+    t('lifeChat.examplePillSaving'),
+    t('lifeChat.examplePillTodo'),
+    t('lifeChat.examplePillPerson'),
   ];
 
   return (
@@ -284,7 +343,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
           <div className="min-w-0">
             <div className="text-xs font-bold leading-tight text-[var(--ink-primary)] truncate">
               {isWork
-                ? tr('lifeChat.workModeTitle', { zh: '💼 Looma 工作助手', en: '💼 Looma Work' })
+                ? t('lifeChat.workModeTitle')
                 : `🌙 ${settings.personaName || 'Looma'}`}
             </div>
             <div className="text-xs text-[var(--accent-primary)] font-medium leading-tight">
@@ -324,7 +383,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
             </div>
             <div
               className="flex flex-wrap items-center justify-center gap-1.5 pt-1 max-w-sm"
-              aria-label={tr('lifeChat.examplesAria', { zh: '试试这样说', en: 'Try saying' })}
+              aria-label={t('lifeChat.examplesAria')}
             >
               {examplePills.map((sample) => (
                 <button
@@ -349,7 +408,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
               <div
                 className={`px-3.5 py-2.5 rounded-2xl text-[13px] leading-relaxed break-words max-w-[88%] ${
                   isUser
-                    ? 'bg-[var(--accent-primary)] text-[#FFFCF6] rounded-tr-xs'
+                    ? 'bg-[var(--accent-primary)] text-[var(--on-accent)] rounded-tr-xs'
                     : 'bg-[var(--surface-subtle)] text-[var(--ink-primary)] border border-[var(--line-hairline)] rounded-tl-xs'
                 }`}
               >
@@ -359,7 +418,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
                       <img
                         key={idx}
                         src={att}
-                        alt={tr('lifeChat.attachmentLabel', { zh: '图片附件', en: 'Image attachment' })}
+                        alt={t('lifeChat.attachmentLabel')}
                         className="rounded-lg max-h-36 w-auto object-cover"
                       />
                     ))}
@@ -442,7 +501,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
                   )}
                   {!todoConfirmed && (
                     <span className="hidden sm:inline-block text-xs font-mono text-[var(--ink-muted)] bg-[var(--surface-subtle)] px-1.5 py-0.5 rounded">
-                      {tr('lifeChat.todoEscHint', { zh: 'Esc 忽略', en: 'Esc Dismiss' })}
+                      {t('lifeChat.todoEscHint')}
                     </span>
                   )}
                 </div>
@@ -461,7 +520,7 @@ export const ChatPill: React.FC<ChatPillProps> = ({
                     type="button"
                     onClick={handleConfirmTodo}
                     disabled={todoBusy}
-                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                    className="min-h-[var(--touch-target-min,34px)] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
                   >
                     <CheckCircle2 size={13} />
                     <span>{t('lifeChat.confirmBtn')}</span>
@@ -492,11 +551,11 @@ export const ChatPill: React.FC<ChatPillProps> = ({
             <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-[var(--line-hairline)]">
               <span className="inline-flex items-center gap-1 text-xs text-[var(--ink-muted)]">
                 <Clock size={12} aria-hidden="true" />
-                {tr('lifeChat.todoQuickTimeLabel', { zh: '可选补充时间：', en: 'Optional time:' })}
+                {t('lifeChat.todoQuickTimeLabel')}
               </span>
               <input
                 type="datetime-local"
-                aria-label={tr('lifeChat.todoQuickTimeAria', { zh: '补充提醒时间', en: 'Reminder date and time' })}
+                aria-label={t('lifeChat.todoQuickTimeAria')}
                 value={quickDueAt}
                 onChange={(e) => {
                   setQuickDueAt(e.target.value);
@@ -520,13 +579,17 @@ export const ChatPill: React.FC<ChatPillProps> = ({
               ref={textareaRef}
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
+              onBlur={() => flushDraftSync()}
               onKeyDown={handleKeyDown}
               onFocus={(e) => {
                 const target = e.currentTarget;
                 const scroller = scrollRef.current;
                 if (scroller && isNearBottomRef.current) {
+                  const prefersReducedMotion = typeof window !== 'undefined'
+                    && typeof window.matchMedia === 'function'
+                    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
                   if (typeof scroller.scrollTo === 'function') {
-                    scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+                    scroller.scrollTo({ top: scroller.scrollHeight, behavior: prefersReducedMotion ? 'auto' : 'smooth' });
                   } else {
                     scroller.scrollTop = scroller.scrollHeight;
                   }
@@ -556,13 +619,13 @@ export const ChatPill: React.FC<ChatPillProps> = ({
             onClick={handleSend}
             disabled={isLoading || sendPending || !inputText.trim()}
             aria-label={t('lifeChat.sendAria')}
-            className="min-h-[var(--touch-target-min,34px)] min-w-[var(--touch-target-min,34px)] p-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[#FFFCF6] disabled:opacity-40 transition-colors cursor-pointer flex items-center justify-center shrink-0"
+            className="min-h-[var(--touch-target-min,34px)] min-w-[var(--touch-target-min,34px)] p-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] disabled:opacity-40 transition-colors cursor-pointer flex items-center justify-center shrink-0"
           >
             <Send size={15} />
           </button>
         </div>
         <span id="life-chat-kbd-hint" className="hidden sm:block text-xs text-[var(--ink-muted)] px-1">
-          {tr('lifeChat.keyboardHint', { zh: 'Enter 发送 · Shift+Enter 换行', en: 'Enter to send · Shift+Enter for newline' })}
+          {t('lifeChat.keyboardHint')}
         </span>
       </div>
     </div>

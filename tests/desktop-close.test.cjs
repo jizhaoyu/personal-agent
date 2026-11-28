@@ -35,6 +35,7 @@ async function launch() {
     app, BrowserWindow: TestWindow,
     ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
     screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1280, height: 1024 } }) },
+    globalShortcut: { register: () => true, unregister: () => {}, unregisterAll: () => {} },
     dialog: { showMessageBox: (_parent, options) => new Promise(resolve => dialogs.push({ options, resolve })) },
   };
   vm.runInNewContext(fs.readFileSync(path.join(process.cwd(), 'electron/main.cjs'), 'utf8'), {

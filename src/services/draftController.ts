@@ -1,21 +1,26 @@
 import type { CaptureDraft } from '../types';
+import { cloneJson } from './nlp/clone';
 
 export type DraftSaveState = 'idle' | 'unsaved' | 'saving' | 'saved' | 'error';
 export interface DraftState { draft: CaptureDraft; status: DraftSaveState; error?: string }
-const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
 
 /** Owns one editor across page changes. A saved draft is never a business confirmation. */
 export function createDraftController(initial: CaptureDraft, save: (draft: CaptureDraft) => Promise<void>, options: { delayMs?: number } = {}) {
-  let state: DraftState = { draft: copy(initial), status: initial.text.trim() || initial.proposal ? 'saved' : 'idle' };
+  let state: DraftState = { draft: cloneJson(initial), status: initial.text.trim() || initial.proposal ? 'saved' : 'idle' };
   let generation = 0, savedVersion = initial.draftVersion;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let queue = Promise.resolve(); let disposed = false;
   const listeners = new Set<(state: DraftState) => void>();
-  const emit = () => { if (!disposed) for (const listener of listeners) listener(state); };
+  const emit = () => {
+    if (disposed) return;
+    for (const listener of listeners) {
+      try { listener(state); } catch {}
+    }
+  };
   const cancelTimer = () => { if (timer) clearTimeout(timer); timer = undefined; };
   async function flush(): Promise<void> {
     cancelTimer(); if (disposed) return;
-    const ownedGeneration = generation, target = copy(state.draft);
+    const ownedGeneration = generation, target = cloneJson(state.draft);
     const operation = queue.then(async () => {
       if (disposed || ownedGeneration !== generation || target.draftVersion <= savedVersion) return;
       state = { ...state, status: 'saving', error: undefined }; emit();
@@ -39,13 +44,13 @@ export function createDraftController(initial: CaptureDraft, save: (draft: Captu
     subscribe(listener: (value: DraftState) => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     update(draft: CaptureDraft) {
       if (disposed) return;
-      state = { draft: copy(draft), status: 'unsaved' }; emit(); cancelTimer();
+      state = { draft: cloneJson(draft), status: 'unsaved' }; emit(); cancelTimer();
       timer = setTimeout(() => { void flush().catch(() => undefined); }, options.delayMs ?? 500);
     },
     flush,
     reset(draft: CaptureDraft) {
       cancelTimer(); generation++; savedVersion = draft.draftVersion;
-      state = { draft: copy(draft), status: 'idle' }; emit();
+      state = { draft: cloneJson(draft), status: 'idle' }; emit();
     },
     dispose() { disposed = true; generation++; cancelTimer(); listeners.clear(); },
   };

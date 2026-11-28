@@ -1,8 +1,11 @@
 import { mkdtemp, readdir, readFile, writeFile, mkdir, cp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import ts from 'typescript';
+
+const require = createRequire(import.meta.url);
+const ts = require('typescript');
 
 const root = process.cwd();
 const out = await mkdtemp(path.join(tmpdir(), 'looma-tests-'));
@@ -20,7 +23,7 @@ async function compile(relative) {
         fileName: name,
       });
       await writeFile(path.join(out, name.replace(/\.ts$/, '.js')), result.outputText);
-    } else if (entry.name.endsWith('.cjs') || entry.name.endsWith('.mjs')) {
+    } else if (entry.name.endsWith('.cjs') || entry.name.endsWith('.mjs') || entry.name.endsWith('.jsonl') || entry.name.endsWith('.json')) {
       await cp(path.join(root, name), path.join(out, name));
     }
   }
@@ -32,8 +35,9 @@ try {
   await compile('electron');
   await compile('shared');
   const files = (await readdir(path.join(out, 'tests'))).filter(name => /\.test\.(js|cjs)$/.test(name));
+  const nodePath = [path.join(root, 'node_modules'), process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
   const result = spawnSync(process.execPath, ['--test', ...files.map(name => path.join(out, 'tests', name))], {
-    cwd: root, stdio: 'inherit', env: { ...process.env, NODE_PATH: path.join(root, 'node_modules') },
+    cwd: root, stdio: 'inherit', env: { ...process.env, NODE_PATH: nodePath },
   });
   process.exitCode = result.status ?? 1;
 } finally {

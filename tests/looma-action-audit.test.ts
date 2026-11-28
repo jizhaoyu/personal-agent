@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createPersonalAgent } from '../src/services/personalAgent';
 import { createTodoService } from '../src/services/todos';
 import type { TodoRecord } from '../src/types';
@@ -11,8 +13,14 @@ type Fixture = {
   expected_task_mutation: null | { task_id: string; operation: string; new_title?: string };
 };
 
-test('isolated Looma action audit with explicit candidate plans', {skip: !existsSync('output/looma-synthetic-action-eval-24.jsonl')}, async () => {
-  const cases: Fixture[] = readFileSync('output/looma-synthetic-action-eval-24.jsonl', 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
+const FIXTURE_PATH = [
+  path.join(__dirname, 'fixtures', 'looma-synthetic-action-eval-24.jsonl'),
+  path.join(process.cwd(), 'tests', 'fixtures', 'looma-synthetic-action-eval-24.jsonl'),
+].find(candidate => existsSync(candidate))!;
+
+test('isolated Looma action audit with explicit candidate plans', async () => {
+  assert.ok(FIXTURE_PATH && existsSync(FIXTURE_PATH), 'synthetic 24-case action audit fixture must exist');
+  const cases: Fixture[] = readFileSync(FIXTURE_PATH, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
   assert.equal(cases.length, 24);
   const now = Date.parse('2026-11-02T02:00:00Z');
   const expectedTimes: Record<string,string> = {
@@ -36,10 +44,11 @@ test('isolated Looma action audit with explicit candidate plans', {skip: !exists
     const todos = createTodoService(async command => {
       if (command.op==='list') return {todos:[...records.values()].map(t=>structuredClone(t))};
       if (command.op==='put') {
-        assert.equal(records.get(command.todo.id)?.revision??null,command.expectedRevision);
-        writes.push(command.todo.id);
-        records.set(command.todo.id,structuredClone(command.todo));
-        return {todo:command.todo};
+        const todo = command.todo as TodoRecord;
+        assert.equal(records.get(todo.id)?.revision??null,command.expectedRevision);
+        writes.push(todo.id);
+        records.set(todo.id,structuredClone(todo));
+        return {todo};
       }
       return {ok:true};
     },{now:()=>now});
@@ -72,7 +81,14 @@ test('isolated Looma action audit with explicit candidate plans', {skip: !exists
     results.push({key,expected,probe:probeIds.has(key),passed,modelCalls,writes,warning:result.warning,needsReview:result.needsReview,initial,final});
   }
   const report={mode:'real service with memory port and injected plans; no live model, no live persistence',results};
-  writeFileSync('output/looma-action-audit.json',JSON.stringify(report,null,2)+'\n');
+  const reportDir = mkdtempSync(path.join(tmpdir(), 'looma-action-audit-'));
+  try {
+    const reportPath = path.join(reportDir, 'looma-action-audit.json');
+    writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n');
+    assert.equal(existsSync(reportPath), true);
+  } finally {
+    rmSync(reportDir, { recursive: true, force: true });
+  }
   assert.equal(results.length,24);
   for (const key of ['c06','m04']) {
     assert.deepEqual(results.find(row=>row.key===key)?.writes,[],`${key}: must not write any todo`);

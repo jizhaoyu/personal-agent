@@ -12,6 +12,7 @@ export interface LoomaAndroidNative {
   recallModel(payloadJson: string): string;
   notifyDue(count: number): boolean;
   todoRequest?(payloadJson: string): string;
+  setMemoryModelEnabled?(enabled: boolean): void;
   setSystemBarStyle?(isLightBackground: boolean): void;
   exportBackupDocument?(requestId: string, suggestedName: string, content: string): boolean;
   saveDocument?(requestId: string, suggestedName: string, mimeType: string, content: string, isBase64: boolean): boolean;
@@ -42,7 +43,7 @@ export function sanitizeAndroidClipboard(text: unknown): string {
 export function createAndroidElectronAdapter(native: LoomaAndroidNative) {
   const quickCaptureListeners = new Set<(text: string) => void>();
   const todoFocusListeners = new Set<(focus: {space: 'life'|'work'; id: string}) => void>();
-  const backupExports = new Map<string, { resolve: (res: { canceled: boolean }) => void; reject: (error: Error) => void }>();
+  const backupExports = new Map<string, { resolve: (res: { canceled: boolean }) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const updateChecks = new Map<string, { resolve: (res: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   let backupSeq = 0;
   let updateSeq = 0;
@@ -53,14 +54,20 @@ export function createAndroidElectronAdapter(native: LoomaAndroidNative) {
     unavailableMessage = '无法调起系统文件保存器。',
   ): Promise<{ canceled: boolean }> => new Promise((resolve, reject) => {
     const requestId = `exp-${Date.now()}-${++backupSeq}`;
-    backupExports.set(requestId, { resolve, reject });
+    const timer = setTimeout(() => {
+      backupExports.delete(requestId);
+      reject(new Error('文件保存超时，请重试。'));
+    }, 300000);
+    backupExports.set(requestId, { resolve, reject, timer });
     try {
       const started = invoke(requestId);
       if (!started) {
+        clearTimeout(timer);
         backupExports.delete(requestId);
         reject(new Error(unavailableMessage));
       }
     } catch (error) {
+      clearTimeout(timer);
       backupExports.delete(requestId);
       reject(error instanceof Error ? error : new Error('文件保存调起失败。'));
     }
@@ -179,6 +186,7 @@ export function createAndroidElectronAdapter(native: LoomaAndroidNative) {
       const requestId = typeof payload?.requestId === 'string' ? payload.requestId : '';
       const entry = backupExports.get(requestId);
       if (!entry) return;
+      clearTimeout(entry.timer);
       backupExports.delete(requestId);
       if (payload?.canceled) {
         entry.resolve({ canceled: true });
@@ -188,6 +196,11 @@ export function createAndroidElectronAdapter(native: LoomaAndroidNative) {
         entry.reject(new Error(payload?.error || '备份文件保存失败，请重试。'));
       }
     },
+    ...(typeof native.setMemoryModelEnabled === 'function' ? {
+      syncMemoryAuthorization: (enabled: boolean) => {
+        try { native.setMemoryModelEnabled!(!!enabled); } catch { /* ignore */ }
+      },
+    } : {}),
     ...(typeof native.getAppVersionInfo === 'function' ? {
       getAppVersionInfo: async () => {
         try {

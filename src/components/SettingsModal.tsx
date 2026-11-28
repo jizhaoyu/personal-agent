@@ -74,6 +74,9 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    const previousActive = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     const initial: AppSettings = { ...settings, language: settings.language || lang };
     setActiveTab(initialTab);
     setForm(initial);
@@ -86,6 +89,9 @@ export function SettingsModal({
     setReminderCapability(null);
     setShaCopied(false);
     setPendingExit(null);
+    if (typeof document !== 'undefined') {
+      document.getElementById('settings-title')?.focus();
+    }
     let active = true;
     const refreshCapability = () => {
       void TodoService.capabilities()
@@ -124,6 +130,9 @@ export function SettingsModal({
       if (typeof window !== 'undefined') {
         window.removeEventListener?.('looma:todo-capabilities', refreshCapability);
       }
+      if (previousActive && previousActive.isConnected && typeof previousActive.focus === 'function') {
+        previousActive.focus();
+      }
     };
   }, [isOpen]);
 
@@ -147,15 +156,49 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])';
+    const isVisible = (el: HTMLElement) => {
+      if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"]')) return false;
+      if (typeof window.getComputedStyle !== 'function') return true;
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        const st = window.getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      if (busy) return;
-      if (pendingExit) {
-        setPendingExit(null);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (busy) return;
+        if (pendingExit) {
+          setPendingExit(null);
+          return;
+        }
+        requestClose('close');
         return;
       }
-      requestClose('close');
+      if (event.key !== 'Tab' || typeof document === 'undefined') return;
+      const scope = document.querySelector<HTMLElement>('.settings-sheet[role="dialog"]');
+      if (!scope) return;
+      const focusables = Array.from(scope.querySelectorAll<HTMLElement>(selector)).filter(isVisible);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (event.shiftKey) {
+        if (!current || current === first || !scope.contains(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!current || current === last || !scope.contains(current)) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -332,6 +375,27 @@ export function SettingsModal({
   const updateResult = updateCheck?.result;
   const checkingUpdates = !!updateCheck?.checking;
   const panelStyle = (tab: SettingsTab) => (activeTab !== tab ? { display: 'none' } : undefined);
+  const tabList: ReadonlyArray<readonly [SettingsTab, string]> = [
+    ['general', t('settings.tabGeneral')],
+    ['ai', t('settings.tabAi')],
+    ['updates', t('settings.tabUpdates')],
+    ['backup', t('settings.tabBackup')],
+  ];
+
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex = index;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabList.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabList.length) % tabList.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = tabList.length - 1;
+    else return;
+    event.preventDefault();
+    const nextKey = tabList[nextIndex][0];
+    setActiveTab(nextKey);
+    if (typeof document !== 'undefined') {
+      document.getElementById(`settings-tab-${nextKey}`)?.focus();
+    }
+  }
 
   return (
     <div className="modal-shade" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) requestClose('close'); }}>
@@ -339,7 +403,7 @@ export function SettingsModal({
         <header className="sheet-header">
           <div>
             <span className="eyebrow">{t('settings.eyebrow')}</span>
-            <h2 id="settings-title">{t('settings.title')}</h2>
+            <h2 id="settings-title" tabIndex={-1}>{t('settings.title')}</h2>
           </div>
           <button type="button" className="icon-btn" onClick={() => requestClose('close')} aria-label={t('settings.closeAria')}>
             <X size={20} />
@@ -347,12 +411,7 @@ export function SettingsModal({
         </header>
 
         <nav className="settings-tabs" role="tablist" aria-label={t('settings.tabsAria')}>
-          {([
-            ['general', t('settings.tabGeneral')],
-            ['ai', t('settings.tabAi')],
-            ['updates', t('settings.tabUpdates')],
-            ['backup', t('settings.tabBackup')],
-          ] as const).map(([tabKey, label]) => (
+          {tabList.map(([tabKey, label], idx) => (
             <button
               key={tabKey}
               type="button"
@@ -360,8 +419,10 @@ export function SettingsModal({
               id={`settings-tab-${tabKey}`}
               aria-controls={`settings-panel-${tabKey}`}
               aria-selected={activeTab === tabKey}
+              tabIndex={activeTab === tabKey ? 0 : -1}
               className={activeTab === tabKey ? 'active' : ''}
               onClick={() => setActiveTab(tabKey)}
+              onKeyDown={event => handleTabKeyDown(event, idx)}
             >
               <span>{label}</span>
               {tabKey === 'updates' && updateResult?.outcome === 'update-available' && (

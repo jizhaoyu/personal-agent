@@ -37,18 +37,59 @@ export function PracticeModal({ onClose }: PracticeModalProps) {
   const [summaryNotice, setSummaryNotice] = useState('');
 
   useEffect(() => {
+    const previousActive = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     if (typeof document !== 'undefined') {
       document.getElementById('practice-title')?.focus();
     }
     if (typeof window === 'undefined') return;
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])';
+    const isVisible = (el: HTMLElement) => {
+      if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"]')) return false;
+      if (typeof window.getComputedStyle !== 'function') return true;
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        const st = window.getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key !== 'Tab' || typeof document === 'undefined') return;
+      const scope = document.querySelector<HTMLElement>('.practice-sheet[role="dialog"]');
+      if (!scope) return;
+      const focusables = Array.from(scope.querySelectorAll<HTMLElement>(selector)).filter(isVisible);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (event.shiftKey) {
+        if (!current || current === first || !scope.contains(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!current || current === last || !scope.contains(current)) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (previousActive && previousActive.isConnected && typeof previousActive.focus === 'function') {
+        previousActive.focus();
+      }
+    };
   }, [onClose]);
 
   function apply(action: (current: PracticeState) => PracticeState) {

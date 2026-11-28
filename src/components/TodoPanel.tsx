@@ -7,6 +7,15 @@ import './todos.css';
 
 const shanghaiDay = (time: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(time);
 
+function useSafeMemo<T>(factory: () => T, deps: readonly unknown[]): T {
+  const internals = (React as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H?: unknown } })
+    .__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (typeof (React as { useMemo?: unknown }).useMemo === 'function' && (!internals || internals.H != null)) {
+    return (React as { useMemo: typeof React.useMemo }).useMemo(factory, deps as React.DependencyList);
+  }
+  return factory();
+}
+
 function parseDateTimeInput(raw?: string): string | undefined {
   if (!raw) return undefined;
   const match = raw.trim().match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
@@ -95,8 +104,33 @@ export function TodoPanel({ space, focusId, focusRequestId, choices, choiceActio
     refreshCapability();
     const unsubscribe = TodoService.subscribe(() => { void load(); refreshCapability(); });
     window.addEventListener?.('looma:todo-capabilities', refreshCapability);
-    const timer = setInterval(() => setNow(Date.now()), 30000);
-    return () => { active = false; listSequence.current++; unsubscribe(); clearInterval(timer); window.removeEventListener?.('looma:todo-capabilities', refreshCapability); };
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const syncTimer = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden === true;
+      if (hidden) {
+        if (timer !== null) { clearInterval(timer); timer = null; }
+      } else if (timer === null) {
+        timer = setInterval(() => setNow(Date.now()), 30000);
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) setNow(Date.now());
+      syncTimer();
+    };
+    syncTimer();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      active = false;
+      listSequence.current++;
+      unsubscribe();
+      if (timer !== null) clearInterval(timer);
+      window.removeEventListener?.('looma:todo-capabilities', refreshCapability);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
   }, [space]);
   useEffect(() => {
     if (focusId === undefined || !panelRef.current) return;
@@ -104,7 +138,16 @@ export function TodoPanel({ space, focusId, focusRequestId, choices, choiceActio
     if (processedFocus.current === request) return;
     if (!focusId) { processedFocus.current = request; panelRef.current.scrollIntoView({ block: 'nearest' }); panelRef.current.focus({ preventScroll: true }); return; }
     const row = Array.from(panelRef.current.querySelectorAll<HTMLElement>('[data-todo-id]')).find(element => element.dataset.todoId === focusId);
-    if (row) { processedFocus.current = request; const details = row.closest('details'); if (details) details.open = true; row.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); row.focus({ preventScroll: true }); }
+    if (row) {
+      processedFocus.current = request;
+      const details = row.closest('details');
+      if (details) details.open = true;
+      const prefersReducedMotion = typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      row.scrollIntoView({ block: 'nearest', behavior: prefersReducedMotion ? 'auto' : 'smooth' });
+      row.focus({ preventScroll: true });
+    }
   }, [focusId, focusRequestId, data]);
   useEffect(() => {
     const targetId = pendingTimeFocusId.current;
@@ -167,7 +210,7 @@ export function TodoPanel({ space, focusId, focusRequestId, choices, choiceActio
     const isEditingTime = !!editingTimeIds[todo.id];
     return <article key={todo.id} data-todo-id={todo.id} tabIndex={-1} className={`todo-row${completed ? ' todo-row--completed' : ''}${todo.id === focusId ? ' todo-row--focused' : ''}`}>
       <div className="todo-row-content"><strong>{todo.title}</strong><span className="todo-time">{completed ? t('todo.completedHistoryLabel') : dueLabel(todo)}</span>
-        {!completed && !suggested && !todo.dueAt && <details className="todo-source" open={isEditingTime} onToggle={event => { const isOpen = (event.currentTarget as HTMLDetailsElement).open; setEditingTimeIds(prev => ({ ...prev, [todo.id]: isOpen })); }}><summary>{t('todo.setLaterSummary')}</summary><p>{t('todo.setLaterHint')}</p><input aria-label={t('todo.reminderTimeAria', { title: todo.title })} type="datetime-local" value={dates[todo.id] || ''} onChange={event => { const nextValue = event.target.value; setDates(value => ({ ...value, [todo.id]: nextValue })); }}/><button className="text-btn" disabled={!!busyId || !dates[todo.id]} onClick={() => act(todo, 'approve')}>{t('todo.setReminderBtn')}</button></details>}
+        {!completed && !suggested && !todo.dueAt && <details className="todo-source" open={isEditingTime} onToggle={event => { const isOpen = (event.currentTarget as HTMLDetailsElement).open; setEditingTimeIds(prev => ({ ...prev, [todo.id]: isOpen })); }}><summary>{t('todo.setLaterSummary')}</summary><p>{t('todo.setLaterHint')}</p><input aria-label={t('todo.reminderTimeAria', { title: todo.title })} type="datetime-local" value={dates[todo.id] || ''} onChange={event => { const nextValue = event.target.value; setDates(value => ({ ...value, [todo.id]: nextValue })); }}/><button type="button" className="text-btn" disabled={!!busyId || !dates[todo.id]} onClick={() => act(todo, 'approve')}>{t('todo.setReminderBtn')}</button></details>}
         {!completed && !suggested && !!todo.dueAt && isEditingTime && <div className="todo-source todo-inline-editor">
           <label className="todo-date-label">{t('todo.adjustTimeSummary')}<input aria-label={t('todo.reminderTimeAria', { title: todo.title })} type="datetime-local" value={dates[todo.id] || ''} onChange={event => { const nextValue = event.target.value; setDates(value => ({ ...value, [todo.id]: nextValue })); }}/></label>
           <div className="button-row">
@@ -180,18 +223,18 @@ export function TodoPanel({ space, focusId, focusRequestId, choices, choiceActio
       </div>
       {!completed && <div className="todo-actions">
         {suggested ? <>
-          <button className="soft-btn" disabled={!!busyId} aria-label={t('todo.approveAria', { title: todo.title })} onClick={() => act(todo, 'approve')}>{t('todo.approveBtn')}</button>
+          <button type="button" className="soft-btn" disabled={!!busyId} aria-label={t('todo.approveAria', { title: todo.title })} onClick={() => act(todo, 'approve')}>{t('todo.approveBtn')}</button>
           <button type="button" className="text-btn" disabled={!!busyId} onClick={() => openTimeEditor(todo, false)}>{dates[todo.id] ? t('todo.changeTimeBtn') : t('todo.pickTimeBtn')}</button>
         </> : <>
-          <button className="soft-btn" disabled={!!busyId} aria-label={t('todo.completeAria', { title: todo.title })} onClick={() => act(todo, 'complete')}>{t('todo.completeBtn')}</button>
-          <button className="text-btn" disabled={!!busyId} aria-label={t('todo.snoozeAria', { title: todo.title })} onClick={() => act(todo, 'snooze')}>{t('todo.snoozeBtn')}</button>
+          <button type="button" className="soft-btn" disabled={!!busyId} aria-label={t('todo.completeAria', { title: todo.title })} onClick={() => act(todo, 'complete')}>{t('todo.completeBtn')}</button>
+          <button type="button" className="text-btn" disabled={!!busyId} aria-label={t('todo.snoozeAria', { title: todo.title })} onClick={() => act(todo, 'snooze')}>{t('todo.snoozeBtn')}</button>
           {!!todo.dueAt && !isEditingTime && <button type="button" className="text-btn" disabled={!!busyId} onClick={() => openTimeEditor(todo)}>{t('todo.adjustTimeBtn')}</button>}
         </>}
-        <button className="text-btn" disabled={!!busyId} aria-label={t('todo.cancelAria', { title: todo.title })} onClick={() => act(todo, 'cancel')}>{t('todo.cancelBtn')}</button>
+        <button type="button" className="text-btn" disabled={!!busyId} aria-label={t('todo.cancelAria', { title: todo.title })} onClick={() => act(todo, 'cancel')}>{t('todo.cancelBtn')}</button>
       </div>}
     </article>;
   }
-  const groups = groupTodos(rows, now);
+  const groups = useSafeMemo(() => groupTodos(rows, now), [rows, now]);
   const isWork = space === 'work';
   const loaded = data?.space === space;
   const panelTitle = isWork ? t('todo.workTitle') : t('todo.lifeTitle');
@@ -224,12 +267,12 @@ export function TodoPanel({ space, focusId, focusRequestId, choices, choiceActio
         <button type="button" className="text-btn" onClick={() => void permissions()}>{t('todo.enableExactAlarmsBtn')}</button>
       ) : null}
     </div>}
-    {error && <p className="todo-error" role="alert">{error}<button className="text-btn" onClick={() => void load()}>{t('todo.retryLoadBtn')}</button></p>}
-    {choices && choices.length > 0 && <div className="todo-choice" role="group" aria-label={t('todo.choiceAria', { verb: choiceVerb })}><p>{t('todo.choicePrompt', { verb: choiceVerb })}</p>{choices.filter(todo => todo.space === space).map(todo => <button key={todo.id} className="soft-btn" disabled={!!busyId} onClick={() => {
+    {error && <p className="todo-error" role="alert">{error}<button type="button" className="text-btn" onClick={() => void load()}>{t('todo.retryLoadBtn')}</button></p>}
+    {choices && choices.length > 0 && <div className="todo-choice" role="group" aria-label={t('todo.choiceAria', { verb: choiceVerb })}><p>{t('todo.choicePrompt', { verb: choiceVerb })}</p>{choices.filter(todo => todo.space === space).map(todo => <button key={todo.id} type="button" className="soft-btn" disabled={!!busyId} onClick={() => {
       if (choiceAction !== 'time') return act(todo, choiceAction, true);
       openTimeEditor(todo);
       onChoiceDone?.();
-    }}>{todo.title} · {dueLabel(todo)}</button>)}<button className="text-btn" onClick={onChoiceDone}>{t('todo.choiceSkipBtn')}</button></div>}
+    }}>{todo.title} · {dueLabel(todo)}</button>)}<button type="button" className="text-btn" onClick={onChoiceDone}>{t('todo.choiceSkipBtn')}</button></div>}
     {visibleGroups.length > 0 ? <div className="todo-groups">{visibleGroups.map(([key, title]) => <section className={`todo-group todo-group--${key}`} key={key}><h3>{title}<span>{groups[key].length}</span></h3>{groups[key].length ? groups[key].map(row) : <p className="todo-empty">{loaded ? t('todo.groupEmpty') : t('todo.groupLoading')}</p>}</section>)}</div>
       : !error && (loaded ? <p className="todo-work-empty">{t('todo.workEmpty')}</p> : <p className="todo-work-empty" role="status">{t('todo.workLoading')}</p>)}
     {(!isWork || groups.completed.length > 0) && <details className="todo-history"><summary>{t('todo.completedSummary', { count: groups.completed.length })}</summary>{groups.completed.map(row)}</details>}

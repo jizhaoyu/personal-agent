@@ -38,8 +38,40 @@ function packageTrial(root, { outputRoot = path.join(root, 'output/trial') } = {
   fs.appendFileSync(path.join(directory, '试用前请读.txt'), '\r\n便携包使用独立应用名称，其默认资料目录可能与源码启动版不同。旧资料仍在原目录；需要迁移时，请从原版完整备份，再在本版审阅导入，不会自动合并或搬移。\r\n构建清单的SHA256用于核对本地构建内容，不是数字签名，也不能证明安装来源可信。\r\n');
   return { directory, executable: path.join(directory, 'Looma.exe'), buildInfo: info, productionFiles: files.length };
 }
+function pruneTrialOutputs(outputRoot, keepCount) {
+  if (!Number.isInteger(keepCount) || keepCount < 1 || !fs.existsSync(outputRoot)) return [];
+  const base = fs.realpathSync(outputRoot);
+  const builds = fs.readdirSync(base, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && /^Looma-trial-\d{8}T\d{6}Z-[a-f0-9]+-win32-x64$/i.test(entry.name))
+    .map(entry => {
+      const fullPath = path.join(base, entry.name);
+      return { name: entry.name, fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+  const removed = [];
+  for (const entry of builds.slice(keepCount)) {
+    fs.rmSync(entry.fullPath, { recursive: true, force: true });
+    removed.push(entry.name);
+  }
+  return removed;
+}
+function parseKeepArg(argv) {
+  const keepIdx = argv.indexOf('--keep');
+  if (keepIdx !== -1) {
+    const parsed = Number.parseInt(argv[keepIdx + 1], 10);
+    if (!Number.isInteger(parsed) || parsed < 1) throw new Error('--keep 参数必须为正整数。');
+    return parsed;
+  }
+  return argv.includes('--prune') ? 2 : null;
+}
 if (require.main === module) {
-  try { console.log(JSON.stringify(packageTrial(path.resolve(__dirname, '..')), null, 2)); }
+  try {
+    const root = path.resolve(__dirname, '..');
+    const keepCount = parseKeepArg(process.argv.slice(2));
+    const result = packageTrial(root);
+    if (keepCount !== null) result.prunedBuilds = pruneTrialOutputs(path.join(root, 'output/trial'), keepCount);
+    console.log(JSON.stringify(result, null, 2));
+  }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { packageTrial };
+module.exports = { packageTrial, pruneTrialOutputs };

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, BookOpen, Check, ChevronDown, Database, Pin, Search, Sparkles, Trash2, X } from 'lucide-react';
 import type { WorkspaceMode } from '../types';
 import { newId } from '../services/storage';
@@ -7,6 +7,7 @@ import type { RecordMutation } from '../persistence/repository';
 import { confirmCorrection, memorySources, planForget, recall, reviewFact, summarizeEvents } from '../persistence/memory';
 import type { ManagedMemory, MemorySummary, RecallEvidence } from '../persistence/memory';
 import { formatBudgetAmount, useI18n } from '../i18n';
+import { useModalFocus } from './useModalFocus';
 import '../persistence/memory.css';
 
 export interface MemoryCenterProps {
@@ -61,20 +62,34 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
   const subjectInputRef = useRef<HTMLInputElement>(null);
   const factInputRef = useRef<HTMLTextAreaElement>(null);
   const pendingComposeFocusRef = useRef<'subject' | 'fact' | null>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const skipPinReloadRef = useRef(false);
 
   const listContextKey = tab === 'facts' ? `${mode}:memory` : tab === 'archive' ? `${mode}:${kind}` : `${mode}:${tab}`;
   const [loadedContextKey, setLoadedContextKey] = useState('');
-  const visibleRows = loadedContextKey === listContextKey ? rows : [];
-  const filteredFacts = statusFilter === 'all'
-    ? visibleRows
-    : visibleRows.filter((item: ManagedMemory) => (item.status || 'active') === statusFilter);
-  const selectableRows: any[] = tab === 'facts'
-    ? filteredFacts.filter((item: ManagedMemory) => !item.status || item.status === 'active')
-    : tab === 'archive'
+  const visibleRows = useMemo(
+    () => (loadedContextKey === listContextKey ? rows : []),
+    [loadedContextKey, listContextKey, rows],
+  );
+  const filteredFacts = useMemo(
+    () => (statusFilter === 'all'
       ? visibleRows
-      : [];
-  const selectedSet = new Set(selectedIds);
-  const selectedRows = selectableRows.filter(item => selectedSet.has(item.id));
+      : visibleRows.filter((item: ManagedMemory) => (item.status || 'active') === statusFilter)),
+    [statusFilter, visibleRows],
+  );
+  const selectableRows: any[] = useMemo(
+    () => (tab === 'facts'
+      ? filteredFacts.filter((item: ManagedMemory) => !item.status || item.status === 'active')
+      : tab === 'archive'
+        ? visibleRows
+        : []),
+    [tab, filteredFacts, visibleRows],
+  );
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedRows = useMemo(
+    () => selectableRows.filter(item => selectedSet.has(item.id)),
+    [selectableRows, selectedSet],
+  );
 
   function focusComposeForm(target: 'subject' | 'fact' = 'fact') {
     if (composeRef.current) composeRef.current.open = true;
@@ -160,23 +175,21 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
   }, [mode, tab, kind, query]);
 
   useEffect(() => Repository.subscribe(() => {
+    if (skipPinReloadRef.current) return;
     if (tab !== 'recall') void load();
   }), [mode, tab, kind, query]);
 
-  useEffect(() => {
-    if (!review && !deleting && !sourceRows) return;
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
+  const activeDialogOpen = Boolean(review || deleting || sourceRows);
+  useModalFocus({
+    isOpen: activeDialogOpen,
+    containerRef: dialogRef,
+    onClose: () => {
       if (sourceRows) { setSourceRows(null); return; }
       if (busy) return;
       if (deleting) { setDeleting(null); return; }
       if (review) setReview(null);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [review, deleting, sourceRows, busy]);
+    },
+  });
 
   async function perform(action: () => Promise<void>) {
     const ownedMode = mode;
@@ -436,6 +449,7 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
 
   return (
     <section className="memory-center" aria-label={t('memory.sectionAria', { space: spaceName })} aria-busy={busy}>
+      <div className="memory-center-main" inert={activeDialogOpen}>
       <div className="memory-heading">
         <div>
           <span className="memory-eyebrow">{t('memory.eyebrow')}</span>
@@ -634,7 +648,19 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void perform(async () => { await Repository.upsert(mode, 'memory', [{ ...item, pinned: !item.pinned }]); })}
+                          onClick={() => void perform(async () => {
+                            const nextPinned = !item.pinned;
+                            skipPinReloadRef.current = true;
+                            try {
+                              await Repository.upsert(mode, 'memory', [{ ...item, pinned: nextPinned }]);
+                              if (modeRef.current === mode) {
+                                setRows(prev => prev.map(row => row.id === item.id ? { ...row, pinned: nextPinned } : row));
+                              }
+                            } finally {
+                              await Promise.resolve();
+                              skipPinReloadRef.current = false;
+                            }
+                          })}
                         >
                           <Pin size={13} />
                           {item.pinned ? t('memory.unpinBtn') : t('memory.pinBtn')}
@@ -884,10 +910,11 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
       )}
 
       {busy && <p className="memory-loading" role="status">{t('memory.busyStatus')}</p>}
+      </div>
 
       {review && (
         <div className="memory-dialog-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setReview(null); }}>
-          <section className="memory-dialog memory-dialog-shell" role="dialog" aria-modal="true" aria-labelledby="memory-review-title">
+          <section ref={dialogRef} tabIndex={-1} className="memory-dialog memory-dialog-shell" role="dialog" aria-modal="true" aria-labelledby="memory-review-title">
             <div className="memory-dialog-header">
               <h3 id="memory-review-title">{review.conflicts.length ? t('memory.reviewConflictHeading') : t('memory.reviewNewHeading')}</h3>
               <button type="button" aria-label={t('common.close')} onClick={() => !busy && setReview(null)}><X size={18} /></button>
@@ -910,7 +937,7 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
 
       {deleting && (
         <div className="memory-dialog-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setDeleting(null); }}>
-          <section className="memory-dialog memory-dialog-shell" role="dialog" aria-modal="true" aria-labelledby="memory-delete-title">
+          <section ref={dialogRef} tabIndex={-1} className="memory-dialog memory-dialog-shell" role="dialog" aria-modal="true" aria-labelledby="memory-delete-title">
             <div className="memory-dialog-header">
               <h3 id="memory-delete-title">
                 {deleting.rows.length > 1
@@ -948,7 +975,7 @@ export function MemoryCenter({ mode, onNotice, modelEnabled = false, connectionC
 
       {sourceRows && (
         <div className="memory-dialog-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setSourceRows(null); }}>
-          <section className="memory-dialog memory-dialog-shell" role="dialog" aria-modal="true" aria-labelledby="memory-source-title">
+          <section ref={dialogRef} tabIndex={-1} className="memory-dialog memory-dialog-shell" role="dialog" aria-modal="true" aria-labelledby="memory-source-title">
             <div className="memory-dialog-header">
               <h3 id="memory-source-title">{t('memory.sourceDialogHeading')}</h3>
               <button type="button" aria-label={t('memory.sourceCloseAria')} onClick={() => setSourceRows(null)}><X size={18} /></button>

@@ -184,7 +184,7 @@ export function summarizeEvents(space: WorkspaceMode, events: CommittedChangeEve
     }).join('；');
     return `${new Date(event.createdAt).toISOString().slice(0, 10)} ${updates}`;
   }).join('\n').slice(0, 6000);
-  return { id: `summary-${space}-${selected.at(-1)?.id || 'empty'}`, mode: space, content, sourceIds, createdAt: now, status: 'active' };
+  return { id: `summary-${space}-${(selected[selected.length - 1]?.id) || 'empty'}`, mode: space, content, sourceIds, createdAt: now, status: 'active' };
 }
 
 export async function retrieveRecallEvidence(repository: { query: (space: WorkspaceMode, kind: any, options: any) => Promise<{items: any[]; nextCursor?: string | null}> }, query: string, space: WorkspaceMode, selectedId?: string): Promise<RecallEvidence> {
@@ -216,10 +216,17 @@ export async function retrieveRecallEvidence(repository: { query: (space: Worksp
   ]);
   // Include retraction markers for each selected source, including markers older than the visible page.
   const extra: ManagedMemory[] = [];
-  for (const id of new Set<string>([...messages.map((item: any) => item.id), ...summaries.flatMap((item: any) => item.sourceIds || [])])) {
-    const related = await repository.query(space, 'memory', { relatedId: id, limit: 200 });
-    extra.push(...related.items);
-    if (related.nextCursor) extra.push({ id: `blocked-${id}`, mode: space, category: 'experience', fact: '来源关系超过本次检索上限', createdAt: 0, importance: 0, status: 'retracted', sourceIds: [id] });
+  const relatedSourceIds = [...new Set<string>([...messages.map((item: any) => item.id), ...summaries.flatMap((item: any) => item.sourceIds || [])])];
+  for (let i = 0; i < relatedSourceIds.length; i += 16) {
+    const batch = relatedSourceIds.slice(i, i + 16);
+    const pages = await Promise.all(batch.map(async id => ({
+      id,
+      related: await repository.query(space, 'memory', { relatedId: id, limit: 200 }),
+    })));
+    for (const { id, related } of pages) {
+      extra.push(...related.items);
+      if (related.nextCursor) extra.push({ id: `blocked-${id}`, mode: space, category: 'experience', fact: '来源关系超过本次检索上限', createdAt: 0, importance: 0, status: 'retracted', sourceIds: [id] });
+    }
   }
   return buildRecallEvidence({ query, space, facts: [...facts, ...extra], messages, summaries, engagements });
 }

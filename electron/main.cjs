@@ -27,6 +27,7 @@ let persistence;
 let createPersistence;
 let persistenceInitError = '';
 let importing = false;
+let exporting = false;
 let expandedBounds;
 let compact = false;
 let contentProtected = false;
@@ -217,10 +218,36 @@ function applyContentProtection(flag) {
   return contentProtected;
 }
 
+function needsTodoExclusivity(command) {
+  const op = command?.op;
+  if (!op || ['init', 'bootstrap', 'get', 'getMany', 'list', 'stats', 'workHome', 'exportPage', 'exportSnapshot'].includes(op)) return false;
+  if (op === 'transaction') {
+    return Array.isArray(command.mutations) && command.mutations.some(m => m?.kind === 'todo');
+  }
+  return ['undo', 'restore', 'migrate', 'settings', 'mode', 'rebuildIndexes'].includes(op);
+}
+
+function normalizeComparableUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'file:') {
+      parsed.pathname = parsed.pathname.replace(/^\/([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}:/`);
+    }
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
 function registerHandlers() {
+  const activeWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed?.()) throw new Error('主窗口不可用');
+    return mainWindow;
+  };
   const handle = (channel, callback) => ipcMain.handle(channel, trustedHandler(callback));
-  handle('window:minimize', () => mainWindow.minimize());
-  handle('window:close', () => mainWindow.close());
+  handle('window:minimize', () => activeWindow().minimize());
+  handle('window:close', () => activeWindow().close());
   handle('window:closeGuardReady', ready => {
     if (typeof ready !== 'boolean') throw new Error('退出保存状态无效');
     closeGuard?.setReady(ready);
@@ -231,8 +258,9 @@ function registerHandlers() {
   });
   handle('window:setAlwaysOnTop', flag => {
     if (typeof flag !== 'boolean') throw new Error('置顶设置无效');
-    mainWindow.setAlwaysOnTop(flag);
-    const current = mainWindow.isAlwaysOnTop();
+    const win = activeWindow();
+    win.setAlwaysOnTop(flag);
+    const current = win.isAlwaysOnTop();
     saveWindowStateNow();
     return current;
   });
@@ -243,30 +271,31 @@ function registerHandlers() {
   handle('window:isContentProtected', () => contentProtected);
   handle('window:setCompact', flag => {
     if (typeof flag !== 'boolean') throw new Error('窗口状态无效');
+    const win = activeWindow();
     if (compact === flag) return { compact };
-    const bounds = getSafeWindowBounds(mainWindow) || { x: 0, y: 0, width: 480, height: 820 };
+    const bounds = getSafeWindowBounds(win) || { x: 0, y: 0, width: 480, height: 820 };
     if (flag) {
       expandedBounds = bounds;
-      mainWindow.setMinimumSize?.(220, 96);
-      mainWindow.setResizable?.(false);
+      win.setMinimumSize?.(220, 96);
+      win.setResizable?.(false);
     } else {
-      mainWindow.setResizable?.(true);
+      win.setResizable?.(true);
     }
     const target = flag ? { x: bounds.x + bounds.width - 220, y: bounds.y, width: 220, height: 96 } : (expandedBounds || bounds);
     const area = getWorkAreaForBounds(target);
     if (!flag) {
-      mainWindow.setMinimumSize?.(Math.min(340, area.width), Math.min(480, area.height));
+      win.setMinimumSize?.(Math.min(340, area.width), Math.min(480, area.height));
     }
     const width = Math.min(target.width, area.width), height = Math.min(target.height, area.height);
-    mainWindow.setBounds({ width, height, x: Math.max(area.x, Math.min(target.x, area.x + area.width - width)), y: Math.max(area.y, Math.min(target.y, area.y + area.height - height)) });
+    win.setBounds({ width, height, x: Math.max(area.x, Math.min(target.x, area.x + area.width - width)), y: Math.max(area.y, Math.min(target.y, area.y + area.height - height)) });
     compact = flag;
     if (flag) saveWindowStateNow();
     return { compact };
   });
   handle('store:request', command => {
-    if (importing && !['init', 'bootstrap', 'get', 'list', 'stats'].includes(command?.op)) return { ok: false, error: '正在恢复完整备份，请稍候再修改资料。' };
+    if (importing && !['init', 'bootstrap', 'get', 'getMany', 'list', 'stats', 'workHome'].includes(command?.op)) return { ok: false, error: '正在恢复完整备份，请稍候再修改资料。' };
     const request = () => persistence ? persistence.request(command) : { ok: false, error: persistenceInitError || '本地资料库尚未打开' };
-    return todoDesktop ? todoDesktop.runExclusive(request) : request();
+    return todoDesktop && needsTodoExclusivity(command) ? todoDesktop.runExclusive(request) : request();
   });
   handle('todo:request', command => {
     if (importing) return { ok: false, error: '正在恢复完整备份，请稍候再修改待办。' };
@@ -274,12 +303,20 @@ function registerHandlers() {
   });
   handle('store:export', async () => {
     if (importing) throw new Error('正在恢复完整备份，请稍候再导出。');
-    const result = await dialog.showSaveDialog(mainWindow, { title: '导出 Looma 完整业务备份', defaultPath: `Looma-v5-${new Date().toISOString().slice(0, 10)}.jsonl`, filters: [{ name: 'Looma 备份', extensions: ['jsonl'] }] });
-    if (result.canceled || !result.filePath) return { canceled: true };
-    if (!persistence) throw new Error('本地资料库尚未打开，请先恢复有效备份');
-    const saved = await persistence.exportToFile(result.filePath);
-    if (!saved.ok) throw new Error(saved.error || '备份导出失败');
-    return { canceled: false };
+    if (exporting) throw new Error('已有备份导出窗口正在操作，请稍候。');
+    exporting = true;
+    try {
+      const win = activeWindow();
+      const result = await dialog.showSaveDialog(win, { title: '导出 Looma 完整业务备份', defaultPath: `Looma-v5-${new Date().toISOString().slice(0, 10)}.jsonl`, filters: [{ name: 'Looma 备份', extensions: ['jsonl'] }] });
+      if (result.canceled || !result.filePath) return { canceled: true };
+      if (importing) throw new Error('正在恢复完整备份，请稍候再导出。');
+      if (!persistence) throw new Error('本地资料库尚未打开，请先恢复有效备份');
+      const saved = await persistence.exportToFile(result.filePath);
+      if (!saved.ok) throw new Error(saved.error || '备份导出失败');
+      return { canceled: false };
+    } finally {
+      exporting = false;
+    }
   });
   handle('store:saveDocument', async payload => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -319,7 +356,7 @@ function registerHandlers() {
       throw new Error('文件大小无效或超出 16MB 限制');
     }
 
-    const result = await dialog.showSaveDialog(mainWindow, {
+    const result = await dialog.showSaveDialog(activeWindow(), {
       title: '保存文件',
       defaultPath: safeName,
       filters: [{ name: DOCUMENT_FILTER_NAMES[ext] || ext.toUpperCase(), extensions: [ext] }],
@@ -334,12 +371,15 @@ function registerHandlers() {
     return { canceled: false };
   });
   handle('store:import', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, { title: '选择完整业务备份（将替换两个空间）', properties: ['openFile'], filters: [{ name: 'Looma 备份', extensions: ['jsonl'] }] });
-    if (result.canceled || !result.filePaths[0]) return { canceled: true };
     if (importing) throw new Error('已有完整备份正在恢复，请稍候。');
+    if (exporting) throw new Error('正在导出备份，请完成后再导入。');
     importing = true;
-    todoDesktop?.suspend();
+    let suspended = false;
     try {
+      const result = await dialog.showOpenDialog(activeWindow(), { title: '选择完整业务备份（将替换两个空间）', properties: ['openFile'], filters: [{ name: 'Looma 备份', extensions: ['jsonl'] }] });
+      if (result.canceled || !result.filePaths[0]) return { canceled: true };
+      todoDesktop?.suspend();
+      suspended = true;
       // Drain earlier native writes before taking over the database for restore.
       await todoDesktop?.flush();
       let staged;
@@ -367,17 +407,21 @@ function registerHandlers() {
       }
       if (!restored.ok) throw new Error(restored.error || '备份校验失败，原数据未替换');
       return { canceled: false };
-    } finally { importing = false; await todoDesktop?.resume().catch(() => {}); }
+    } finally {
+      importing = false;
+      if (suspended) await todoDesktop?.resume().catch(() => {});
+    }
   });
   handle('window:resize', size => {
     if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height)) throw new Error('窗口尺寸无效');
-    const currentBounds = getSafeWindowBounds(mainWindow);
+    const win = activeWindow();
+    const currentBounds = getSafeWindowBounds(win);
     const area = getWorkAreaForBounds(currentBounds);
-    const [oldWidth, oldHeight] = typeof mainWindow.getSize === 'function' ? mainWindow.getSize() : [currentBounds?.width ?? 480, currentBounds?.height ?? 820];
-    const [oldX, oldY] = typeof mainWindow.getPosition === 'function' ? mainWindow.getPosition() : [currentBounds?.x ?? area.x, currentBounds?.y ?? area.y];
+    const [oldWidth, oldHeight] = typeof win.getSize === 'function' ? win.getSize() : [currentBounds?.width ?? 480, currentBounds?.height ?? 820];
+    const [oldX, oldY] = typeof win.getPosition === 'function' ? win.getPosition() : [currentBounds?.x ?? area.x, currentBounds?.y ?? area.y];
     const width = Math.round(Math.min(area.width, Math.max(300, size.width)));
     const height = Math.round(Math.min(area.height, Math.max(100, size.height)));
-    mainWindow.setBounds({
+    win.setBounds({
       width, height,
       x: Math.max(area.x, Math.min(area.x + area.width - width, oldX + oldWidth - width)),
       y: Math.max(area.y, Math.min(area.y + area.height - height, oldY + (oldHeight - height) / 2)),
@@ -391,8 +435,9 @@ function registerHandlers() {
   handle('model:propose', value => services.proposeModel(value));
   handle('model:captureAgent', value => services.captureAgentModel(value));
   handle('model:recall', async value => {
+    if (!persistence) throw new Error(persistenceInitError || '本地资料库尚未打开');
     const settings = await persistence.request({ op: 'settings' });
-    return services.recallModel({ ...value, authorized: settings.memoryModelEnabled === true });
+    return services.recallModel({ ...value, authorized: settings?.memoryModelEnabled === true });
   });
   handle('model:cancel', requestId => services.cancelModel(requestId));
   handle('notifications:due', value => services.notifyDue(value));
@@ -443,8 +488,12 @@ function createTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 Looma', click: () => showMainWindow() },
     { label: '打开待办', click: () => { void (async () => {
-      const result = await persistence?.request({ op: 'init' });
-      showMainWindow({ space: result?.mode === 'life' ? 'life' : 'work', id: '' });
+      try {
+        const result = await persistence?.request({ op: 'init' });
+        showMainWindow({ space: result?.mode === 'life' ? 'life' : 'work', id: '' });
+      } catch {
+        showMainWindow();
+      }
     })(); } },
     { type: 'separator' },
     { label: '退出并停止提醒', click: () => closeGuard ? closeGuard.requestQuit() : quitAfterSave() },
@@ -454,9 +503,10 @@ function createTray() {
 
 function registerGlobalShortcuts() {
   try {
-    globalShortcut.register('CommandOrControl+Shift+L', () => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isMinimized()) mainWindow.restore();
+    const registered = globalShortcut.register('CommandOrControl+Shift+L', () => {
+      if (!mainWindow || mainWindow.isDestroyed?.()) return;
+      if (mainWindow.isMinimized?.()) mainWindow.restore();
+      ensureWindowOnScreen();
       mainWindow.show();
       mainWindow.focus();
 
@@ -470,6 +520,9 @@ function registerGlobalShortcuts() {
         console.warn('[Looma] 剪贴板读取异常:', err);
       }
     });
+    if (registered === false) {
+      console.warn('[Looma] 全局快捷键 CommandOrControl+Shift+L 已被其他应用占用。');
+    }
   } catch (err) {
     console.warn('[Looma] 注册全局快捷键 CommandOrControl+Shift+L 失败:', err);
   }
@@ -551,9 +604,13 @@ function createWindow() {
     if (pendingTodoFocus) { window.webContents.send('todo:focus', pendingTodoFocus); pendingTodoFocus = null; }
   });
   expectedUrl = target.type === 'file' ? pathToFileURL(target.value).href : target.value;
+  const normalizedExpectedUrl = normalizeComparableUrl(expectedUrl);
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url !== expectedUrl) event.preventDefault();
+    if (normalizeComparableUrl(url) !== normalizedExpectedUrl) event.preventDefault();
+  });
+  mainWindow.webContents.on('will-redirect', (event, url) => {
+    if (normalizeComparableUrl(url) !== normalizedExpectedUrl) event.preventDefault();
   });
   mainWindow.webContents.on('will-attach-webview', event => event.preventDefault());
   if (target.type === 'file') mainWindow.loadFile(target.value);
@@ -595,6 +652,10 @@ app.whenReady().then(async () => {
   });
   powerMonitor?.on('resume', () => { void todoDesktop?.refresh().catch(() => {}); });
   powerMonitor?.on('unlock-screen', () => { void todoDesktop?.refresh().catch(() => {}); });
+  powerMonitor?.on('shutdown', () => { quitAfterSave(); });
+});
+app.on('session-end', () => {
+  quitAfterSave();
 });
 app.on('before-quit', event => {
   if (actuallyQuitting) return;

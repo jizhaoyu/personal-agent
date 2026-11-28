@@ -19,7 +19,7 @@ const unique = xs => new Set(xs.map(x => x?.id)).size === xs.length;
 const status = x => ['active', 'superseded', 'retracted'].includes(x);
 const commonLife = ['expense', 'person', 'wallet', 'rpg'];
 const commonWork = ['engagement', 'task', 'capture_draft', 'followup', 'condition', 'closure', 'artifact'];
-export const clone = x => JSON.parse(JSON.stringify(x));
+export const clone = x => (typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(x) : JSON.parse(JSON.stringify(x)));
 export function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (object(value)) return `{${Object.keys(value).filter(k => value[k] !== undefined).sort().map(k => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(',')}}`;

@@ -1,6 +1,10 @@
 import type { CustomLivingCard, TodoRecord, WorkspaceMode } from '../types';
-import { shanghaiDateKey } from './dates';
+import { shanghaiAddDays, shanghaiDateKey } from './dates';
 import { newId } from './storage';
+import { escapeRegExp, setBoundedCache } from './nlp/clone';
+import { parseChineseInt } from './nlp/numerals';
+
+export { shanghaiAddDays };
 
 export const MAX_ACTIVE_CHECKINS = 3;
 export const MAX_CHECKIN_DAYS = 365;
@@ -89,9 +93,35 @@ export function hasCheckedToday(card: CustomLivingCard, now: number = Date.now()
   return getCheckedDates(card).includes(today);
 }
 
+const REMINDER_TIME_RE = /^(\d{1,2})[:：](\d{2})$/;
+const SPOKEN_CLOCK_RE =
+  /(?:每日|每天|每晚|最晚|晚上|夜间|傍晚|下午|早上|上午|凌晨)?\s*([零一二两三四五六七八九十\d]{1,3})\s*(?:([:：])(\d{2})|点(?:(半|[一三13]刻)|([零一二两三四五六七八九十\d]{1,3})分?)?)/;
+const EVENING_CLOCK_PREFIX_RE = /(?:每晚|晚上|夜里|傍晚|下午)\s*[零一二两三四五六七八九十\d]/;
+const EVENING_HINT_RE = /(?:每晚|晚上|夜里|最晚)/;
+const MORNING_HINT_RE = /上午|早上|清晨|凌晨|AM|am/;
+const SPOKEN_SKIP_QUOTE_RE = /[《》「」]|目标\s*\d/;
+const SPOKEN_CREATE_RE =
+  /(?:开启|开始|启动|新建|创建|加一?个|建一?个|完成|想完成|想要完成|连续|坚持)\s*(?:一个|一条)?\s*([一二两三四五六七八九十百\d]{1,5})\s*天(?:的)?\s*([^\s，,。；;！？!?"'《》「」“”]{1,20}?)\s*(?:的)?打卡(?![\s\S]*目标\s*\d)/;
+const SPOKEN_UNIT_GUARD_RE = /\d+(?:公里|km|米|ml|斤|kg|元|块)/i;
+const SPOKEN_REMINDER_TAIL_RE = /(?:最晚|每日|每天|每晚)[^，,。；;]*$/;
+const SPOKEN_NEGATION_RE = /(?:还没|没有|未|别|不要|不|如果|假如|假设|[?？])/;
+const SPOKEN_INCREMENT_GUARD_RE = /[+＋]\s*\d|完成了?\s*\d/;
+const CHECKIN_TITLE_REGEX_CACHE = new Map<string, RegExp>();
+
+function getCheckinHitRegex(title: string): RegExp {
+  const cached = CHECKIN_TITLE_REGEX_CACHE.get(title);
+  if (cached) return cached;
+  const escaped = escapeRegExp(title);
+  const compiled = new RegExp(
+    `(?:今日|今天|刚刚|刚才)?\\s*(?:已完成|已|完成了?|打(?:了)?)?\\s*${escaped}\\s*(?:已完成|已|完成了?|今日|今天)?\\s*打卡(?:完成了?|了)?|打卡\\s*${escaped}`,
+  );
+  setBoundedCache(CHECKIN_TITLE_REGEX_CACHE, title, compiled, 100);
+  return compiled;
+}
+
 export function normalizeReminderTime(raw?: string): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const match = raw.trim().match(/^(\d{1,2})[:：](\d{2})$/);
+  const match = raw.trim().match(REMINDER_TIME_RE);
   if (!match) return undefined;
   const hour = Number(match[1]);
   const minute = Number(match[2]);
@@ -99,11 +129,6 @@ export function normalizeReminderTime(raw?: string): string | undefined {
     return undefined;
   }
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-}
-
-export function shanghaiAddDays(dateKey: string, deltaDays: number): string {
-  const utc = Date.parse(`${dateKey}T00:00:00Z`);
-  return new Date(utc + deltaDays * 86400000).toISOString().slice(0, 10);
 }
 
 export function computeNextCheckinReminderDueAt(
@@ -247,31 +272,8 @@ export function deleteCheckinCard(allCards: CustomLivingCard[], cardId: string):
   return allCards.filter(c => !(c.id === cardId && isCheckinCard(c)));
 }
 
-function parseChineseInt(raw: string): number {
-  const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) return Number(trimmed);
-  const map: Record<string, number> = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-  if (trimmed in map) return map[trimmed];
-  const hundredMatch = trimmed.match(/^(?:([一二两三四五六七八九])百)(?:(零)|([一二三四五六七八九])十)?([一二三四五六七八九])?$/);
-  if (hundredMatch) {
-    const h = map[hundredMatch[1]] * 100;
-    const t = hundredMatch[3] ? map[hundredMatch[3]] * 10 : 0;
-    const o = hundredMatch[4] ? map[hundredMatch[4]] : 0;
-    return h + t + o;
-  }
-  if (trimmed.includes('十')) {
-    const [a, b] = trimmed.split('十');
-    const tens = a ? map[a] : 1;
-    const ones = b ? map[b] : 0;
-    if (Number.isInteger(tens) && Number.isInteger(ones)) return tens * 10 + ones;
-  }
-  return -1;
-}
-
 export function parseSpokenCheckinReminderTime(text: string): string | undefined {
-  const clockMatch = text.match(
-    /(?:每日|每天|每晚|最晚|晚上|夜间|傍晚|下午|早上|上午|凌晨)?\s*([零一二两三四五六七八九十\d]{1,3})\s*(?:([:：])(\d{2})|点(?:(半|[一三13]刻)|([零一二两三四五六七八九十\d]{1,3})分?)?)/,
-  );
+  const clockMatch = text.match(SPOKEN_CLOCK_RE);
   if (!clockMatch) return undefined;
   let hour = parseChineseInt(clockMatch[1]);
   if (hour < 0 || hour > 23) return undefined;
@@ -289,8 +291,8 @@ export function parseSpokenCheckinReminderTime(text: string): string | undefined
     if (m < 0 || m > 59) return undefined;
     minute = m;
   }
-  const hasEveningPrefix = /(?:每晚|晚上|夜里|傍晚|下午)\s*[零一二两三四五六七八九十\d]/.test(clockMatch[0])
-    || (hour >= 1 && hour <= 11 && /(?:每晚|晚上|夜里|最晚)/.test(text) && !/上午|早上|清晨|凌晨|AM|am/.test(text) && hour >= 5);
+  const hasEveningPrefix = EVENING_CLOCK_PREFIX_RE.test(clockMatch[0])
+    || (hour >= 1 && hour <= 11 && EVENING_HINT_RE.test(text) && !MORNING_HINT_RE.test(text) && hour >= 5);
   if (hasEveningPrefix && hour >= 1 && hour <= 11) hour += 12;
   return normalizeReminderTime(`${hour}:${String(minute).padStart(2, '0')}`);
 }
@@ -309,16 +311,14 @@ export function tryApplySpokenCheckin(
   now: number = Date.now(),
 ): SpokenCheckinResult {
   const clean = factsText.trim();
-  if (!clean || /[《》「」]|目标\s*\d/.test(clean)) return { handled: false };
+  if (!clean || SPOKEN_SKIP_QUOTE_RE.test(clean)) return { handled: false };
 
-  const createMatch = clean.match(
-    /(?:开启|开始|启动|新建|创建|加一?个|建一?个|完成|想完成|想要完成|连续|坚持)\s*(?:一个|一条)?\s*([一二两三四五六七八九十百\d]{1,5})\s*天(?:的)?\s*([^\s，,。；;！？!?"'《》「」“”]{1,20}?)\s*(?:的)?打卡(?![\s\S]*目标\s*\d)/,
-  );
+  const createMatch = clean.match(SPOKEN_CREATE_RE);
   if (createMatch) {
     const days = parseChineseInt(createMatch[1]);
     const rawTitle = createMatch[2].replace(/^(?:每日|每天|的|一个|一条)+/, '').trim();
-    if (days >= 1 && days <= MAX_CHECKIN_DAYS && rawTitle && !/\d+(?:公里|km|米|ml|斤|kg|元|块)/i.test(rawTitle)) {
-      const reminderTextMatch = clean.match(/(?:最晚|每日|每天|每晚)[^，,。；;]*$/);
+    if (days >= 1 && days <= MAX_CHECKIN_DAYS && rawTitle && !SPOKEN_UNIT_GUARD_RE.test(rawTitle)) {
+      const reminderTextMatch = clean.match(SPOKEN_REMINDER_TAIL_RE);
       const reminder = reminderTextMatch ? parseSpokenCheckinReminderTime(reminderTextMatch[0]) : undefined;
       try {
         const { card, cards } = createCheckinCard(allCards, {
@@ -344,14 +344,12 @@ export function tryApplySpokenCheckin(
     }
   }
 
-  if (/(?:还没|没有|未|别|不要|不|如果|假如|假设|[?？])/.test(clean)) return { handled: false };
+  if (SPOKEN_NEGATION_RE.test(clean)) return { handled: false };
   const checkins = allCards.filter(c => isCheckinCard(c) && !c.archived);
+  if (SPOKEN_INCREMENT_GUARD_RE.test(clean)) return { handled: false };
   for (const card of checkins) {
-    const escaped = card.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const hit = new RegExp(
-      `(?:今日|今天|刚刚|刚才)?\\s*(?:已完成|已|完成了?|打(?:了)?)?\\s*${escaped}\\s*(?:已完成|已|完成了?|今日|今天)?\\s*打卡(?:完成了?|了)?|打卡\\s*${escaped}`,
-    ).test(clean);
-    if (!hit || /[+＋]\s*\d|完成了?\s*\d/.test(clean)) continue;
+    if (!clean.includes(card.title)) continue;
+    if (!getCheckinHitRegex(card.title).test(clean)) continue;
     if (hasCheckedToday(card, now)) {
       return { handled: true, kind: 'already-checked', card, errorCode: 'ALREADY_DONE_TODAY', message: `「${card.title}」今天已经打过卡了（每日限 1 格）` };
     }

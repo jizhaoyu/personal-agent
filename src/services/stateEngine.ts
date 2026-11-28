@@ -1,6 +1,6 @@
 import type {
   WorkspaceMode, StateMutationReceipt, ProposedChangeSet, WorkPartition, LifePartition, WorkOperation,
-  Engagement, ProjectTaskItem, DealStage, ExpenseEntry, FollowUpItem, ConditionIntent,
+  Engagement, ProjectTaskItem, DealStage, ExpenseEntry, FollowUpItem, ConditionIntent, MemoryItem,
 } from '../types';
 import { StorageService, newId, validateProposal } from './storage';
 import { resolveDeadline, shanghaiDateKey } from './dates';
@@ -8,6 +8,9 @@ import { routeLifeInput } from './lifeRouting';
 import { tryApplySpokenCheckin } from './checkins';
 import { evaluateFollowUpTransition, reviseConditionIntent, transitionConditionIntent } from './conditionIntents';
 import { validateTransaction } from '../../shared/persistence-core.mjs';
+import { cloneJson, escapeRegExp, setBoundedCache } from './nlp/clone';
+import { parseAmountToken } from './nlp/numerals';
+import { WORK_ACTION_PATTERN, itemMatchesTitle, normalizeItemCore } from './nlp/titleMatch';
 
 interface ProposalContext {
   mode: WorkspaceMode;
@@ -20,6 +23,13 @@ interface ProposalContext {
 }
 const DATE = '(?:\\d{4}[年\\-/]\\d{1,2}[月\\-/]\\d{1,2}[日号]?|\\d{1,2}月\\d{1,2}[日号]?|(?:下周|本周|这周|周|下星期|本星期|这星期|星期|下礼拜|本礼拜|这礼拜|礼拜)[一二三四五六日天]|大后天|后天|明天|明早|明晚|今天|今晚|今日|(?:下|这|本)个?月底|月底|(?:下|这|本)个?月初|月初|月中|\\d{1,2}天(?:后|之后|内)|\\d{1,2}号)';
 const CLOCK = '(?:\\s*(?:早上|上午|中午|下午|傍晚|晚上|凌晨)?\\s*(?:\\d{1,2}(?:[:：]\\d{2}|点(?:半|一刻|三刻|\\d{1,2}分?)?)|[一二两三四五六七八九十]{1,3}点(?:半|一刻|三刻)?))?';
+const DATE_RE = new RegExp(DATE);
+const NOT_DATE_CLOCK_RE = new RegExp(`不是\\s*${DATE}${CLOCK}前?`);
+const LEADING_NOT_DATE_CLOCK_RE = new RegExp(`^不是\\s*${DATE}${CLOCK}前?\\s*`);
+const RESCHEDULE_CLAUSE_RE = new RegExp(`^(.*?)\\s*(?:改成|改到|改为|推迟到|延后到|顺延到|提前到|挪到|调到|调整到|调整为)\\s*(${DATE}${CLOCK})前?(?:\\s*((?:${WORK_ACTION_PATTERN})[^，,；。]*))?$`);
+const ACTION_MIN2_RE = new RegExp(`^(?:${WORK_ACTION_PATTERN}).{2,}`);
+const WORK_TASK_PATTERN_RE = new RegExp(`(${DATE}${CLOCK})前?\\s*(?:(?:我方|我们|咱们|我|乙方|客户|对方|甲方|他|她|他们|她们)(?:这边|那边)?)?\\s*(?:要|需要|必须|得|先|会|将|再|顺便|抽空|亲自|直接)?\\s*(?:过去|过来|去|来(?![电]))?\\s*(?:((?:到?现场|上门|当面|线下)?(?:${WORK_ACTION_PATTERN})([^，,；。]*))|(把[^，,；。]*?(?:${WORK_ACTION_PATTERN})[^，,；。]*))`, 'g');
+const WORK_CLAUSE_ACTION_RE = new RegExp(`(?:负责|会|将|需要|要)?\\s*(?:(${WORK_ACTION_PATTERN})([^，,；。]+)|(把[^，,；。]*?(?:${WORK_ACTION_PATTERN})[^，,；。]*))`);
 const NEGATIVE = /还没|尚未|未能|没有|不是|并非|未进入|不曾|未成交|未签|没签|没成交|未打款/;
 const HYPOTHETICAL = /如果|假如|假设|倘若|可能|或许|也许|预计|有望/;
 const STRONG_HYPOTHETICAL = /如果|假如|假设|倘若/;
@@ -51,26 +61,32 @@ function normalizeLifeClause(text: string): string {
 }
 
 const UNCERTAIN = '还没确认|尚未确认|未确认|没有确认|待确认|还没确定|尚未确定|未确定|没有确定|还没定|尚未定|未定|没定|待定|暂定|先别定|还没拍板|尚未拍板|未拍板|还没敲定|尚未敲定|可能|或许|也许|大概|左右';
-function uncertaintyNear(text: string, subject: string, extraUncertain = ''): boolean {
+const BUDGET_SUBJECT = '预算|金额|报价|合同额|总价|费用|单位';
+const BUDGET_EXTRA_UNCERTAIN = '还没说明白|没说明白|说不清|没说清|没说清楚|没写清';
+const DATE_SUBJECT = '时间|日期|时刻|期限|截止|交付时间|具体几点|几点|哪天|哪一天|什么时候|何时';
+const DATE_EXTRA_UNCERTAIN = '再定|再说|以后再说|以后再定|没想好|还没想好|没定好|还没说|没说定|未说明|不定';
+const compileUncertaintyRe = (subject: string, extra = '') => {
+  const expr = extra ? `${UNCERTAIN}|${extra}` : UNCERTAIN;
+  return new RegExp(`(?:${subject})[^，,；;。]{0,14}(?:${expr})|(?:${expr})[^，,；;。]{0,8}(?:${subject})`);
+};
+const BUDGET_UNCERTAIN_CLAUSE_RE = compileUncertaintyRe(BUDGET_SUBJECT, BUDGET_EXTRA_UNCERTAIN);
+const DATE_UNCERTAIN_CLAUSE_RE = compileUncertaintyRe(DATE_SUBJECT, DATE_EXTRA_UNCERTAIN);
+
+function hasUncertainClause(text: string, re: RegExp): boolean {
   // Commas delimit independent facts: “还没成交，已确认预算” is not an uncertain budget.
-  const uncertainExpr = extraUncertain ? `${UNCERTAIN}|${extraUncertain}` : UNCERTAIN;
-  return normalizeGroupedNumbers(text).split(/[，,；;。\n]/).some(clause =>
-    new RegExp(`(?:${subject})[^，,；;。]{0,14}(?:${uncertainExpr})|(?:${uncertainExpr})[^，,；;。]{0,8}(?:${subject})`).test(clause));
+  return normalizeGroupedNumbers(text).split(/[，,；;。\n]/).some(clause => re.test(clause));
 }
 export function budgetIsUncertain(text: string): boolean {
   const norm = normalizeGroupedNumbers(text);
-  return uncertaintyNear(norm, '预算|金额|报价|合同额|总价|费用|单位', '还没说明白|没说明白|说不清|没说清|没说清楚|没写清')
+  return hasUncertainClause(norm, BUDGET_UNCERTAIN_CLAUSE_RE)
     || /(?:预算|金额|报价|合同额|总价)\s*(?:约|大概|不是|并非)/.test(norm)
     || /(?:不是|并非)\s*[¥￥]?\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千万]+)\s*(?:万元|万块|万|千元|千|块钱|块|元|w|k)?\s*(?:的)?(?:预算|金额|报价|合同额|总价)/i.test(norm)
     || /(?:万|千|百|块|元|[wk])\s*还是\s*(?:万|千|百|块|元|[wk])|(?:还没|没有|未|没)(?:说明白|说清|说清楚|讲清|讲明白|明确|写清).{0,10}(?:万|千|百|块|元|单位|金额)|(?:单位|金额单位).{0,8}(?:未定|待定|不明|不清|没说|没写|不确定)/i.test(norm)
     || /不要当真|别当真|不作数|不算数/.test(norm);
 }
 export function dateIsUncertain(text: string): boolean {
-  return uncertaintyNear(
-    text,
-    '时间|日期|时刻|期限|截止|交付时间|具体几点|几点|哪天|哪一天|什么时候|何时',
-    '再定|再说|以后再说|以后再定|没想好|还没想好|没定好|还没说|没说定|未说明|不定',
-  ) || /(?:暂定|可能|或许|也许)\s*(?:明天|后天|大后天|今天|下?周|本周|下?星期|下?礼拜|月底|月初|\d{1,2}月|\d{4}年)/.test(text);
+  return hasUncertainClause(text, DATE_UNCERTAIN_CLAUSE_RE)
+    || /(?:暂定|可能|或许|也许)\s*(?:明天|后天|大后天|今天|下?周|本周|下?星期|下?礼拜|月底|月初|\d{1,2}月|\d{4}年)/.test(text);
 }
 
 const BARE_BUDGET_QUALIFIER_RE = /^(?:但是|不过|只是|目前|现在|暂时|先)?(?:(?:这个|这笔|该|上述)?(?:预算|金额|报价|价格|总价|合同额|费用|单位|数(?:字|额)?)\s*(?:还)?(?:没|未|待|暂|不)|(?:我们|我方|客户|对方|双方)?\s*(?:目前|现在|暂时|先)?(?:还没|尚未|未|没有)(?:定|确定|确认|拍板|敲定|说清|说明白|讲清)|(?:具体)?单位(?:还)?(?:没|未|不清|没说)|(?:这个数|这数|这笔钱)?(?:先)?(?:不要当真|别当真|不作数|不算数)|(?:还)?(?:没|未)说明白|(?:是)?(?:万|千|百|块|元|[wk])\s*还是\s*(?:万|千|百|块|元|[wk]))/i;
@@ -180,13 +196,16 @@ export function isItemDateUncertain(text: string, title?: string, dateExpr?: str
   }
   const dateClauses = activeClauses
     .map((c, idx) => ({ c, idx }))
-    .filter(({ c }) => new RegExp(DATE).test(c) || dateIsUncertain(c));
+    .filter(({ c }) => DATE_RE.test(c) || dateIsUncertain(c));
   if (!dateClauses.length) return dateIsUncertain(text);
   return dateClauses.every(({ idx }) => isClauseDateUncertain(activeClauses, idx));
 }
 
 const NON_CLIENT_PREFIX_RE = /^(?:那单|这单|那笔|这笔|那条|这条|那个|这个|那块|这块|那边|这边|那头|这头|哪单|哪个|哪位|每单|某单|项目|合同|订单|报价|预算|金额|价格|费用|尾款|预付款|首付款|定金|押金|税点|发票|总价|总额|总计|总共|总预算|总金额|汇总|合计|大概|大约|目前|现在|当前|原本|原来|本来|其实|实际|最终|最后|全部|整体|一共|共计|已经|还没|尚未|暂定|预计|可能|或许|也许|如果|假如|假设|今天|明天|后天|昨天|前天|本周|下周|这周|上周|本月|下月|月底|月初|上午|下午|晚上|早上|刚刚|刚才|一期|二期|三期|甲方|乙方|客户|对方|我们|我方|他们|她们)(?:总|工|姐|哥|叔|姨|董)$/;
 const FAKE_GONG_RE = /(?:人|美|施|加|返|完|开|停|俊|竣|代|员|包|用|招|出|收|赶|抢|手|做|精|细|木|电|焊|钳|泥|瓦|杂|小|大|零|短|长|临|义|特|重|化|军|矿|窝|误|罢|复)工$/;
+const EN_PREFIX_CLIENT_RE = /(?:新?客户|拜访了?|约见了?|见了|联系|对接|跟|和|找|给)\s*([A-Z][A-Za-z0-9.-]{1,20}(?:\s+[A-Z][A-Za-z0-9.-]{1,15})?)/g;
+const EN_SUFFIX_CLIENT_RE = /(?:^|[，,；;。\s])([A-Z][A-Za-z0-9.-]{1,20}(?:\s+[A-Z][A-Za-z0-9.-]{1,15})?)\s*(?:那边|这边|那头|的(?:项目|官网|小程序|系统|预算|报价|合同|需求|方案)|(?:项目|预算|报价|合同额|总价|需求|方案)|(?:刚才|刚刚|刚)?(?:说|表示|答应|确认|反馈|下周|明天|后天))/g;
+
 function findClients(text: string): { name: string; start: number }[] {
   const results: { name: string; start: number }[] = [];
   const seen = new Set<string>();
@@ -194,7 +213,7 @@ function findClients(text: string): { name: string; start: number }[] {
     const key = `${start}:${name}`;
     if (!seen.has(key)) { seen.add(key); results.push({ name, start }); }
   };
-  for (const match of text.matchAll(new RegExp(CLIENT.source, 'g'))) {
+  for (const match of text.matchAll(CLIENT)) {
     const raw = match[0];
     const name = stripClientPrefix(raw);
     if (!name || name.length < 2) continue;
@@ -217,7 +236,7 @@ function findClients(text: string): { name: string; start: number }[] {
     }
     push(name, match.index!);
   }
-  for (const match of text.matchAll(new RegExp(EXPLICIT_PREFIXED_CLIENT_RE.source, 'g'))) {
+  for (const match of text.matchAll(EXPLICIT_PREFIXED_CLIENT_RE)) {
     const candidate = match[1];
     if (!candidate || NON_CHINESE_CLIENT_NOUN_RE.test(candidate) || /(?:总|工|姐|哥|叔|姨|董|生|士|师|理|监)$/.test(candidate)) continue;
     if (/^[说要会能想把给发补打签来去的和跟与]/.test(candidate)) continue;
@@ -225,9 +244,7 @@ function findClients(text: string): { name: string; start: number }[] {
       push(candidate, match.index!);
     }
   }
-  const enPrefixRe = /(?:新?客户|拜访了?|约见了?|见了|联系|对接|跟|和|找|给)\s*([A-Z][A-Za-z0-9.-]{1,20}(?:\s+[A-Z][A-Za-z0-9.-]{1,15})?)/g;
-  const enSuffixRe = /(?:^|[，,；;。\s])([A-Z][A-Za-z0-9.-]{1,20}(?:\s+[A-Z][A-Za-z0-9.-]{1,15})?)\s*(?:那边|这边|那头|的(?:项目|官网|小程序|系统|预算|报价|合同|需求|方案)|(?:项目|预算|报价|合同额|总价|需求|方案)|(?:刚才|刚刚|刚)?(?:说|表示|答应|确认|反馈|下周|明天|后天))/g;
-  for (const re of [enPrefixRe, enSuffixRe]) {
+  for (const re of [EN_PREFIX_CLIENT_RE, EN_SUFFIX_CLIENT_RE]) {
     for (const match of text.matchAll(re)) {
       const cand = match[1].trim();
       if (!cand || cand.length < 2 || ENGLISH_CLIENT_STOPWORDS.has(cand.toUpperCase())) continue;
@@ -241,126 +258,21 @@ function findClients(text: string): { name: string; start: number }[] {
 export const extractClientNames = (text: string): string[] => [...new Set(findClients(text).map(item => item.name))];
 const RESPONSIBILITY_UNCERTAIN = /(?:负责人|责任人|谁来|谁负责|归属|由谁).{0,10}(?:未定|待定|没确定|没确认|不明确)|(?:未定|待定|没确定|没确认).{0,8}(?:负责人|责任人)/;
 const BARE_RESP_UNCERTAIN = /^(?:具体)?(?:负责人|责任人|由谁来?负责|谁来负责|归属)(?:这边|那边)?(?:还)?(?:没定|没确定|没确认|未定|待定|不明确)$/;
-const ACTION = '完成|提交|交付|发送|补充|提供|回传|准备|确认|回复|跟进|联系|拜访|联调|汇报|演示|对齐|评审|修改|调整|优化|上线|部署|测试|验收|沟通|约见|对接|协调|梳理|核对|核实|汇总|落实|拟定|起草|打款|付款|回款|转账|结款|开票|寄出|寄过来|发过来|盖章|走流程|过会|拍板|定下来|批下来|答复|通知|整理|输出|补齐|补交|回电话|回电|打电话|来电|补|给|发|交|签|出|改|做|写|催|约';
 export const HAS_CLOCK = /\d{1,2}(?:[:：]\d{2}|点(?:半|一刻|三刻|\d{1,2}分?)?)|[一二两三四五六七八九十]{1,3}点(?:半|一刻|三刻)?/;
 export function hasClockExpression(value: string): boolean { return HAS_CLOCK.test(value); }
 const GENERIC_REF = /^(?:那条|这条|那个|这个|刚才那条|刚才那个|之前那条|之前那个|上面那条)?(?:跟进)?(?:行动|待办|事项|任务|安排|时间|期限|截止时间)?$/;
-
-function normalizeItemCore(text: string): { core: string; object: string } {
-  const clean = text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s，,。；;！!？?：:“”"‘’'「」『』（）()【】\[\]《》<>·]/g, '')
-    .replace(/^(?:我方|我们|咱们|我|乙方|客户|对方|甲方|他|她|他们|她们|说|表示|答应|承诺|反馈|把|将|去|先|再|要|需要|必须|得|负责|会|请|帮我|给我)+/, '')
-    .replace(/^(?:给|向|找|跟|和)(?:客户|对方|甲方|我们|我方|咱们|我)/, '')
-    .replace(/(?:给|发给|交给|补给|提供给|回传给)(?:客户|对方|甲方|我们|我方|咱们|我)$/, '')
-    .replace(/(?:那件事|这件事|那条待办|这条待办|那条行动|这条行动|那条事项|这条事项|那条|这条|那个|这个|一下|的事|的事情|的时间|的期限|的截止时间|的安排)+$/, '');
-  const core = clean
-    .replace(/^(?:发送|发给|发出|发过去)/, '发')
-    .replace(/^(?:补充|补齐|补交|补上|补给)/, '补')
-    .replace(/^(?:提交|交付|交给|交上)/, '交')
-    .replace(/^(?:提供给|提供)/, '提供')
-    .replace(/^(?:修改|调整|优化|改动)/, '改');
-  const object = core
-    .replace(new RegExp(`^(?:${ACTION})`), '')
-    .replace(/(?:发过来|发来|寄过来|传过来|回传|补齐|补交|整理好|整理|发过去|发出去了|发出|做好|做完|完成|搞定|处理好|收到了|收到|已收到|已补齐|已解决|了)+$/, '');
-  return { core, object };
-}
-
-function itemMatchesTitle(existingTitle: string, candidateTitle: string): boolean {
-  const a = normalizeItemCore(existingTitle);
-  const b = normalizeItemCore(candidateTitle);
-  if (!a.core || !b.core) return false;
-  if (a.core === b.core) return true;
-  if (a.core.length >= 2 && b.core.length >= 2 && (a.core.includes(b.core) || b.core.includes(a.core))) return true;
-  if (a.object.length >= 2 && b.object.length >= 2) {
-    if (a.object === b.object) return true;
-    if (a.object.includes(b.object) || b.object.includes(a.object)) return true;
-  }
-  if (a.object.length >= 2 && (a.object === b.core || b.core.includes(a.object) || a.object.includes(b.core))) return true;
-  return false;
-}
-
-function parseUnitMultiplier(unitRaw: string, hasPrefixSymbol: boolean): number | undefined {
-  const unit = (unitRaw || '').toLowerCase();
-  if (!unit && !hasPrefixSymbol) return undefined;
-  if (unit.startsWith('万') || unit.startsWith('w')) return 10000;
-  if (unit.startsWith('千') || unit.startsWith('k')) return 1000;
-  if (unit === '百') return 100;
-  return 1;
-}
-
-function parseChineseSection(s: string): number {
-  const digits: Record<string, number> = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-  const units: Record<string, number> = { 十: 10, 百: 100, 千: 1000 };
-  let total = 0;
-  let current = 0;
-  for (const ch of s) {
-    if (ch in digits) current = digits[ch];
-    else if (ch in units) {
-      total += (current || 1) * units[ch];
-      current = 0;
-    }
-  }
-  return total + current;
-}
-
-function parseAmountToken(numRaw: string, unitRaw: string, hasPrefixSymbol: boolean): number | undefined {
-  if (!/[\d零一二两三四五六七八九十]/.test(numRaw)) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(numRaw)) {
-    const multiplier = parseUnitMultiplier(unitRaw, hasPrefixSymbol);
-    return multiplier === undefined ? undefined : +numRaw * multiplier;
-  }
-  // Mixed digital + Chinese shorthand like 8万5 / 8万五 (85000), 8万5千 (85000), 1万2 (12000), 4千5 (4500)
-  const digitalWan = numRaw.match(/^(\d+(?:\.\d+)?)万(.+)?$/);
-  if (digitalWan) {
-    const highVal = +digitalWan[1] * 10000;
-    const tail = digitalWan[2] || '';
-    if (!tail) return highVal;
-    if (/^\d$/.test(tail)) return highVal + +tail * 1000;
-    if (/^[一二两三四五六七八九]$/.test(tail)) return highVal + parseChineseSection(tail) * 1000;
-    const tailUnit = tail.match(/^(\d+|[一二两三四五六七八九])(千|百)$/);
-    if (tailUnit) {
-      const n = /^\d+$/.test(tailUnit[1]) ? +tailUnit[1] : parseChineseSection(tailUnit[1]);
-      return highVal + n * (tailUnit[2] === '千' ? 1000 : 100);
-    }
-    if (/^\d+$/.test(tail)) return highVal + +tail;
-    return highVal + parseChineseSection(tail);
-  }
-  const digitalQian = numRaw.match(/^(\d+(?:\.\d+)?)千(.+)?$/);
-  if (digitalQian) {
-    const highVal = +digitalQian[1] * 1000;
-    const tail = digitalQian[2] || '';
-    if (!tail) return highVal;
-    if (/^\d$/.test(tail)) return highVal + +tail * 100;
-    if (/^[一二两三四五六七八九]$/.test(tail)) return highVal + parseChineseSection(tail) * 100;
-    if (/^\d+$/.test(tail)) return highVal + +tail;
-    return highVal + parseChineseSection(tail);
-  }
-  // Colloquial shorthand like 三万五 (35000), 十二万五 (125000), 四千五 (4500)
-  const wanShort = numRaw.match(/^([零一二两三四五六七八九十百千]+)万([一二两三四五六七八九])$/);
-  if (wanShort) return parseChineseSection(wanShort[1]) * 10000 + parseChineseSection(wanShort[2]) * 1000;
-  const qianShort = numRaw.match(/^([一二两三四五六七八九])千([一二两三四五六七八九])$/);
-  if (qianShort) return parseChineseSection(qianShort[1]) * 1000 + parseChineseSection(qianShort[2]) * 100;
-  if (numRaw.includes('万')) {
-    const [high, low] = numRaw.split('万');
-    if (!high) return undefined;
-    return parseChineseSection(high) * 10000 + (low ? parseChineseSection(low) : 0);
-  }
-  if (/[千百]/.test(numRaw)) return parseChineseSection(numRaw);
-  const multiplier = parseUnitMultiplier(unitRaw, hasPrefixSymbol);
-  if (multiplier === undefined) return undefined;
-  return parseChineseSection(numRaw) * multiplier;
-}
 
 const BUDGET_VERB = '从|是|为|在|约|大概|改为|改到|改成|调整为|调整到|调为|调到|确定为|确定是|确认为|确认是|敲定为|敲定是|敲定在|更新为|更新到|定在|定为|定死在|定死为|锁在|锁死在|压到|压在|砍到|砍成|降到|降为|提到|提至|涨到|加到|增加到|变为|变成|批到了|批到|批了|谈到|谈到了|谈成|谈定为|谈定在';
 const AMOUNT_TAIL_GUARD = '(?!\\s*(?:号|日|天|月|年|周|点|个|期|次|份|人))';
 const AMOUNT_NUM = `(\\d+(?:\\.\\d+)?(?:万(?:(?:\\d{1,4}(?:千|百)?|[一二两三四五六七八九](?:千|百)?)${AMOUNT_TAIL_GUARD})?|千(?:(?:\\d{1,3}|[一二两三四五六七八九])${AMOUNT_TAIL_GUARD})?)?|[零一二两三四五六七八九十百千万]+)`;
 const AMOUNT_UNIT = '(万元|万块|万|w元|w|千元|千块|千|k|块钱|块|元|rmb)?';
+const BUDGET_MAIN_RE = new RegExp(`(?:预算|金额|报价|合同额|合同金额|合同总价|总金额|总预算|总价|总额|总计)\\s*(?:${BUDGET_VERB})?\\s*([¥￥])?\\s*${AMOUNT_NUM}\\s*${AMOUNT_UNIT}`, 'i');
+const BUDGET_CORRECTION_RE = new RegExp(`(?:${BUDGET_VERB})\\s*([¥￥])?\\s*${AMOUNT_NUM}\\s*${AMOUNT_UNIT}`, 'gi');
+const BUDGET_MISSING_UNIT_RE = new RegExp(`(?:预算|金额|报价|合同额|合同金额|合同总价|总金额|总预算|总价|总额|总计)\\s*(?:${BUDGET_VERB})?\\s*${AMOUNT_NUM}\\s*$`, 'i');
 
 function extractClauseBudget(clause: string, warnings: string[]): number | undefined {
-  const main = clause.match(new RegExp(`(?:预算|金额|报价|合同额|合同金额|合同总价|总金额|总预算|总价|总额|总计)\\s*(?:${BUDGET_VERB})?\\s*([¥￥])?\\s*${AMOUNT_NUM}\\s*${AMOUNT_UNIT}`, 'i'));
-  const corrections = Array.from(clause.matchAll(new RegExp(`(?:${BUDGET_VERB})\\s*([¥￥])?\\s*${AMOUNT_NUM}\\s*${AMOUNT_UNIT}`, 'gi')))
+  const main = clause.match(BUDGET_MAIN_RE);
+  const corrections = Array.from(clause.matchAll(BUDGET_CORRECTION_RE))
     .filter(candidate => {
       // Scheduling changes and unit-comparison/negation clauses must not override a budget.
       if (!/[\d零一二两三四五六七八九十]/.test(candidate[2])) return false;
@@ -369,7 +281,7 @@ function extractClauseBudget(clause: string, warnings: string[]): number | undef
       const suffix = clause.slice(candidate.index! + candidate[0].length);
       return hasCurrency && !/^\s*(?:点|号|日)/.test(suffix);
     });
-  const match = corrections.at(-1) || main;
+  const match = corrections[corrections.length - 1] || main;
   if (!match) return undefined;
   const value = parseAmountToken(match[2], match[3] || '', !!match[1]);
   if (value === undefined) return undefined;
@@ -396,7 +308,7 @@ function budget(text: string, warnings: string[]): number | undefined {
     if (extracted !== undefined) {
       confirmed = extracted;
       warnings.push(...localWarnings);
-    } else if (new RegExp(`(?:预算|金额|报价|合同额|合同金额|合同总价|总金额|总预算|总价|总额|总计)\\s*(?:${BUDGET_VERB})?\\s*${AMOUNT_NUM}\\s*$`, 'i').test(clause)) {
+    } else if (BUDGET_MISSING_UNIT_RE.test(clause)) {
       sawMissingUnit = true;
     }
   }
@@ -410,6 +322,12 @@ function budget(text: string, warnings: string[]): number | undefined {
 }
 
 const STAGE_VERB = '(?:为|是|改为|改到|更新为|更新到|调整为|调整到|进入|推进到|推进为|切换到|切到|变成|变为|定为)';
+const STAGE_WON_RE = new RegExp(`阶段\\s*${STAGE_VERB}?\\s*赢单成交|(?:已经|已|正式|确认|成功)\\s*(?:完成)?\\s*(?:成交|赢单|签约|打款|回款|签合同)|成交了|合同(?:已经|已)?签好了|签了合同|已回款|已打款|尾款(?:已经|已)?(?:收到|收到了|到账|打过来了|结清)`);
+const STAGE_NEGOTIATION_RE = new RegExp(`进入(?:了)?(?:商务谈判|砍价阶段)|阶段\\s*${STAGE_VERB}?\\s*商务谈判|正在谈判|在谈合同|谈合同|在聊商务|商务推进`);
+const STAGE_QUOTE_RE = new RegExp(`(?:进入(?:了)?|到了?|在)?(?:方案报价阶段)|阶段\\s*${STAGE_VERB}?\\s*方案报价|已经报价|已报价|(?:已经|已|刚)发送?(?:了|出|过去)?(?:方案|报价(?:单|表)?)|发了(?:方案|报价(?:单)?)|(?:方案|报价(?:单)?)(?:已经|已|刚)发(?:过去|给客户|出|了)?|(?:方案|报价(?:单)?)(?:已经|已|刚)?报(?:过去|给客户|了)`);
+const STAGE_REQ_RE = new RegExp(`(?:进入(?:了)?|到了?|在)?(?:需求确认阶段)|阶段\\s*${STAGE_VERB}?\\s*需求确认|需求确认|已确认需求|需求对齐|确认了需求|需求(?:已经|已|刚)?(?:聊清楚|聊透|沟通清楚|对完了|对齐了|明确了|确认了)`);
+const STAGE_INIT_RE = new RegExp(`阶段\\s*${STAGE_VERB}?\\s*初步接触|初步接触|刚认识|刚接触|初次沟通`);
+
 function stageFrom(text: string, fallback: DealStage, warnings: string[]): DealStage {
   const { activeClauses, hasAnyHypothetical } = splitActiveClauses(text);
   const eligible = activeClauses.filter(clause =>
@@ -420,18 +338,105 @@ function stageFrom(text: string, fallback: DealStage, warnings: string[]): DealS
   const hasStageClause = (re: RegExp) => eligible.some(clause => re.test(clause));
   const wonMatched = eligible.some(clause =>
     (!(/(?:明天|后天|下周|下个月|本周|下礼拜|计划|打算|准备|争取|预计|有望)/.test(clause)) || /(?:已经|已|正式|签好了|签了合同|到账|收到)/.test(clause))
-    && new RegExp(`阶段\\s*${STAGE_VERB}?\\s*赢单成交|(?:已经|已|正式|确认|成功)\\s*(?:完成)?\\s*(?:成交|赢单|签约|打款|回款|签合同)|成交了|合同(?:已经|已)?签好了|签了合同|已回款|已打款|尾款(?:已经|已)?(?:收到|收到了|到账|打过来了|结清)`).test(clause),
+    && STAGE_WON_RE.test(clause),
   );
   let nextStage: DealStage = fallback;
   if (wonMatched) nextStage = '赢单成交';
-  else if (hasStageClause(new RegExp(`进入(?:了)?(?:商务谈判|砍价阶段)|阶段\\s*${STAGE_VERB}?\\s*商务谈判|正在谈判|在谈合同|谈合同|在聊商务|商务推进`))) nextStage = '商务谈判';
-  else if (hasStageClause(new RegExp(`(?:进入(?:了)?|到了?|在)?(?:方案报价阶段)|阶段\\s*${STAGE_VERB}?\\s*方案报价|已经报价|已报价|(?:已经|已|刚)发送?(?:了|出|过去)?(?:方案|报价(?:单|表)?)|发了(?:方案|报价(?:单)?)|(?:方案|报价(?:单)?)(?:已经|已|刚)发(?:过去|给客户|出|了)?|(?:方案|报价(?:单)?)(?:已经|已|刚)?报(?:过去|给客户|了)`))) nextStage = '方案报价';
-  else if (hasStageClause(new RegExp(`(?:进入(?:了)?|到了?|在)?(?:需求确认阶段)|阶段\\s*${STAGE_VERB}?\\s*需求确认|需求确认|已确认需求|需求对齐|确认了需求|需求(?:已经|已|刚)?(?:聊清楚|聊透|沟通清楚|对完了|对齐了|明确了|确认了)`))) nextStage = '需求确认';
-  else if (hasStageClause(new RegExp(`阶段\\s*${STAGE_VERB}?\\s*初步接触|初步接触|刚认识|刚接触|初次沟通`))) nextStage = '初步接触';
+  else if (hasStageClause(STAGE_NEGOTIATION_RE)) nextStage = '商务谈判';
+  else if (hasStageClause(STAGE_QUOTE_RE)) nextStage = '方案报价';
+  else if (hasStageClause(STAGE_REQ_RE)) nextStage = '需求确认';
+  else if (hasStageClause(STAGE_INIT_RE)) nextStage = '初步接触';
 
   const blockedWonInAnyClause = !wonMatched && /成交|赢单|签|打款|回款/.test(text) && (hasAnyHypothetical || NEGATIVE.test(text));
   if (blockedWonInAnyClause) warnings.push('检测到否定或假设表述，未推进成交阶段。');
   return nextStage;
+}
+
+const LIFE_CHINESE_NUM = '[一二两三四五六七八九十百千万零]+';
+const LIFE_CURR_UNIT = '万元|万块|万|w元|w|千元|千块|千|k|块钱|块|元|米|大洋|rmb';
+const LIFE_VERB_FIRST_RE = new RegExp(
+  `^(.*?)\\s*(?:实付了?|花了?|付了?|消费了?|支出了?|花费了?|用了?|刷了?|扣了?|出了?|垫了?|AA了?)\\s*[¥￥]?\\s*(\\d+(?:\\.\\d+)?|${LIFE_CHINESE_NUM})\\s*(${LIFE_CURR_UNIT})?\\s*(.*)$`,
+  'i',
+);
+const LIFE_BUY_FIRST_RE = new RegExp(
+  `^(.*?)\\s*(?:买了|点了|充了|交了)\\s*(?:([¥￥])\\s*(\\d+(?:\\.\\d+)?)|(\\d+(?:\\.\\d+)?|${LIFE_CHINESE_NUM})\\s*(${LIFE_CURR_UNIT}))\\s*(.*)$`,
+  'i',
+);
+const LIFE_SCENE_KW = '买了?|吃了?|喝了?|点了?|交了?|充了?|刷了?|打车|滴滴|坐车|地铁|公交|加油|停车费?|洗车|过路费|充电|跑腿|早饭|早餐|午饭|午餐|晚饭|晚餐|夜宵|宵夜|下午茶|咖啡|拿铁|美式|奶茶|果茶|水果|零食|蛋挞|甜品|点心|面包|蛋糕|买菜|生鲜|超市|扫货|百货|日用品|外卖|快递|话费|水费|电费|燃气|网费|房租|物业|电影|理发|洗剪吹|剪发|洗发|配钥匙|开锁|修锁|修车|修鞋|贴膜|干洗|洗衣|打印|复印|挂号|买药|淘宝|京东|拼多多|海底捞|火锅|烧烤|串串';
+const LIFE_ACTION_OR_SCENE_RE = new RegExp(
+  `^(?:今天|刚刚|刚才|昨晚|昨天|早上|上午|中午|下午|晚上|下班|顺便|另外|还有|又|我|去)*\\s*((?:[\\u4e00-\\u9fa5A-Za-z]{1,8}?(?=${LIFE_SCENE_KW}))?(?:${LIFE_SCENE_KW})[^\\d，,。；！？]{0,12}?)\\s*(?:一共|总共|共|是)?\\s*[¥￥]?\\s*(?<![A-Za-z0-9\\-－_])(\\d+(?:\\.\\d+)?)\\s*(${LIFE_CURR_UNIT})?(?!(?:号|日|点|分|秒|岁|周|年|月|天|小时|个|杯|ml|kg|斤|%|折|℃|度|楼|单元|室))`,
+  'i',
+);
+const LIFE_EXPLICIT_UNIT_RE = new RegExp(
+  `^([^，,。；！？\\d]{1,14}?)\\s*(?:([¥￥])\\s*(\\d+(?:\\.\\d+)?)|(?<![A-Za-z0-9\\-－_])(\\d+(?:\\.\\d+)?|${LIFE_CHINESE_NUM})\\s*(${LIFE_CURR_UNIT}))$`,
+  'i',
+);
+const RECEIVED_TRIGGER_GLOBAL_RE = /(?:还给我|发了(?:年终奖|奖金)|卖了|卖出|出掉了?|转手了?|退回来?了?|退还了?|退了|(?:闲鱼|转转|二手)[^，,。]{0,4}出了?|出了?)/g;
+const RECEIVED_CLASSIFIER_PREFIX_RE = /^\s*(?:个|了个|了|一把|台|套)?\s*/;
+const RECEIVED_AMOUNT_TAIL_RE = /^(\d+(?:\.\d+)?)\s*(万|w|千|k|块钱|块|元|米|大洋)?(.*)$/i;
+
+function matchReceivedIncome(clause: string): [string, string, string, string, string, string] | null {
+  if (!/\d/.test(clause)) return null;
+  RECEIVED_TRIGGER_GLOBAL_RE.lastIndex = 0;
+  let triggerMatch: RegExpExecArray | null;
+  while ((triggerMatch = RECEIVED_TRIGGER_GLOBAL_RE.exec(clause)) !== null) {
+    const tEnd = triggerMatch.index + triggerMatch[0].length;
+    const rest = clause.slice(tEnd);
+    const digitOffset = rest.search(/\d/);
+    if (digitOffset < 0) return null;
+    const beforeDigit = rest.slice(0, digitOffset);
+    const blockerIdx = beforeDigit.search(/[，,。；！？]/);
+    if (blockerIdx >= 0) {
+      RECEIVED_TRIGGER_GLOBAL_RE.lastIndex = tEnd + blockerIdx + 1;
+      continue;
+    }
+    const yenFirst = beforeDigit.search(/[¥￥]/);
+    const afterClassifier = beforeDigit.replace(RECEIVED_CLASSIFIER_PREFIX_RE, '');
+    let itemPart = afterClassifier;
+    if (yenFirst >= 0) {
+      const afterYen = beforeDigit.slice(yenFirst + 1);
+      if (!/^\s*$/.test(afterYen)) {
+        RECEIVED_TRIGGER_GLOBAL_RE.lastIndex = tEnd + yenFirst + 1;
+        continue;
+      }
+      itemPart = afterClassifier.slice(0, Math.max(0, afterClassifier.length - (beforeDigit.length - yenFirst)));
+    }
+    const tailMatch = clause.slice(tEnd + digitOffset).match(RECEIVED_AMOUNT_TAIL_RE);
+    if (!tailMatch) continue;
+    return [clause, clause.slice(0, tEnd), itemPart.trim(), tailMatch[1], tailMatch[2] || '', tailMatch[3] || ''];
+  }
+  return null;
+}
+
+const KIN_TITLES = ['妈妈', '老妈', '母亲', '妈', '爸爸', '老爸', '父亲', '爸', '老婆', '媳妇', '爱人', '妻子', '太太', '老公', '丈夫', '先生', '对象', '女朋友', '女友', '男友', '男朋友', '儿子', '女儿', '闺女', '孩子', '宝宝', '爷爷', '奶奶', '姥姥', '姥爷', '外公', '外婆', '公公', '婆婆', '岳父', '岳母', '丈母娘', '哥哥', '姐姐', '弟弟', '妹妹', '哥', '姐', '弟', '妹', '嫂子', '姐夫', '妹夫', '叔叔', '阿姨', '舅舅', '姑姑', '姑妈', '姨妈', '舅妈', '伯父', '伯母', '大伯', '大妈', '大爷', '表哥', '表姐', '表弟', '表妹', '堂哥', '堂姐', '堂弟', '堂妹', '闺蜜', '室友', '发小', '同学', '同事', '朋友'];
+const KIN_REGEX = new RegExp('^(?:我|我的|咱|咱们)?(' + KIN_TITLES.join('|') + ')');
+
+const CHECKIN_CARD_PROG_CACHE = new Map<string, RegExp>();
+function getCardProgRe(cardTitle: string): RegExp {
+  const cached = CHECKIN_CARD_PROG_CACHE.get(cardTitle);
+  if (cached) return cached;
+  const re = new RegExp(`(?:打卡|完成(?:了)?|推进)?\\s*《?${escapeRegExp(cardTitle)}》?\\s*(?:[+＋]\\s*(\\d+)|(?:打卡)?\\s*完成了?\\s*(\\d+)|打卡)`);
+  setBoundedCache(CHECKIN_CARD_PROG_CACHE, cardTitle, re, 128);
+  return re;
+}
+
+function createSegmentTextHelpers(clientName?: string, projectTitle?: string) {
+  const escapedClient = clientName ? escapeRegExp(clientName) : '';
+  const clientPrefixRe = escapedClient ? new RegExp(`^(?:跟|和|找|给)?${escapedClient}(?:的|那边|那头|这边|这头)?`) : null;
+  const projectPrefixRe = projectTitle ? new RegExp(`^(?:${escapeRegExp(projectTitle)})(?:项目)?(?:的|这块|那块|这边|那边)?`) : null;
+  const clientSaidRe = escapedClient
+    ? new RegExp(`^${escapedClient}(?:刚才|刚刚|刚|微信上?|电话里?|口头|那头|那边|这边|那儿|这儿){0,2}(?:说|表示|答应|承诺|反馈|讲|提到|负责|会|将|需要|要)`)
+    : null;
+  const clientConfirmedRe = escapedClient
+    ? new RegExp(`^${escapedClient}(?:刚才|刚刚|刚|微信上?|电话里?)?(?:确认|同意|说明)(?:会|将|要|自己|他|她|对方|他们|[^，,；。]{0,8}(?:给我们|给我方|给我|发过来|发来|寄过来|传过来|回传|打过来|打款|付款|回款))`)
+    : null;
+  const stripPrefix = (raw: string) => {
+    let out = raw.trim();
+    if (clientPrefixRe) out = out.replace(clientPrefixRe, '').trim();
+    if (projectPrefixRe) out = out.replace(projectPrefixRe, '').trim();
+    return out.replace(/^(?:项目|这次|刚才|之前|目前|现在)(?:的|里|上)?/, '').trim();
+  };
+  return { stripPrefix, clientSaidRe, clientConfirmedRe };
 }
 
 function classifyExpenseCategory(title: string): ExpenseEntry['category'] {
@@ -445,7 +450,7 @@ function classifyExpenseCategory(title: string): ExpenseEntry['category'] {
 const INLINE_PROJECT_STOPWORDS = /^(?:那单|这单|那笔|这笔|那个|这个|那块|这块|项目|单|单子|合作项目|目前|现在|当前|刚才|刚刚|之前|上次|本次|这次|今天|明天|昨天|下周|本周|这周|具体|相关|确认|表示|答应|告诉|沟通|联系|负责|谁来|已发|已经|刚发|发了|方案|报价)/;
 function inferInlineProjectTitle(text: string, clientName: string): string | undefined {
   if (!clientName) return undefined;
-  const escaped = clientName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escaped = escapeRegExp(clientName);
   const m = text.match(new RegExp(`${escaped}(?:的|那边(?:的)?|这边(?:的)?|那头(?:的)?)?\\s*([^，,；;。\\s]{2,14}?)\\s*(?:项目|单子?|的)?\\s*(?:预算|报价|金额|合同额|合同金额|总价)(?!单|表|阶段|方案)`));
   if (!m) return undefined;
   const cand = m[1].replace(/^(?:想做|要做|需要做|关于|做|的|一个|个)+/, '').trim();
@@ -453,7 +458,7 @@ function inferInlineProjectTitle(text: string, clientName: string): string | und
   if (INLINE_PROJECT_STOPWORDS.test(cand)) return undefined;
   if (/^(?:是|为|在|有|没|不|要|会|将|能|把|给|向|找|跟|和|说|问|发|改|谈|定|看|算|已|正在|准备|进入|开始)/.test(cand)) return undefined;
   if (/(?:还没|尚未|未能|没有|不是|已经|确认|不确定|未定|待定|报价|预算|金额|总价|时间|日期|几点|几号|刚才|刚刚|刚|微信|电话|口头|说|表示|反馈|答应|承诺|聊)/.test(cand)) return undefined;
-  if (new RegExp(DATE).test(cand)) return undefined;
+  if (DATE_RE.test(cand)) return undefined;
   return cand;
 }
 
@@ -504,15 +509,36 @@ function findKnownClientsInParagraph(paragraph: string, engagements: Engagement[
   const knownNames = [...new Set(engagements.map(e => e.clientName.trim()).filter(name => name.length >= 2))]
     .sort((a, b) => b.length - a.length);
   const found: { name: string; start: number }[] = [];
+  const occupied = new Array<boolean>(paragraph.length).fill(false);
   for (const name of knownNames) {
-    const idx = paragraph.indexOf(name);
-    if (idx < 0) continue;
-    if (/^[A-Za-z0-9._-]+$/.test(name)) {
-      const prev = idx > 0 ? paragraph[idx - 1] : '';
-      const next = paragraph[idx + name.length] || '';
-      if (/[A-Za-z0-9]/.test(prev) || /[A-Za-z0-9]/.test(next)) continue;
+    const isAsciiToken = /^[A-Za-z0-9._-]+$/.test(name);
+    let from = 0;
+    while (from < paragraph.length) {
+      const idx = paragraph.indexOf(name, from);
+      if (idx < 0) break;
+      if (isAsciiToken) {
+        const prev = idx > 0 ? paragraph[idx - 1] : '';
+        const next = paragraph[idx + name.length] || '';
+        if (/[A-Za-z0-9]/.test(prev) || /[A-Za-z0-9]/.test(next)) {
+          from = idx + 1;
+          continue;
+        }
+      }
+      let overlaps = false;
+      for (let k = idx; k < idx + name.length; k++) {
+        if (occupied[k]) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) {
+        from = idx + 1;
+        continue;
+      }
+      for (let k = idx; k < idx + name.length; k++) occupied[k] = true;
+      found.push({ name, start: idx });
+      from = idx + name.length;
     }
-    found.push({ name, start: idx });
   }
   return found.sort((a, b) => a.start - b.start);
 }
@@ -568,16 +594,7 @@ export function findAmbiguousTargetItems(
       if (!targetEng) continue;
 
       const clientName = targetEng.clientName;
-      const escapedClient = clientName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const stripPrefix = (raw: string) => {
-        let out = raw.trim();
-        if (clientName) out = out.replace(new RegExp(`^(?:跟|和|找|给)?${escapedClient}(?:的|那边|那头|这边|这头)?`), '').trim();
-        if (targetEng!.title) {
-          const escapedTitle = targetEng!.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          out = out.replace(new RegExp(`^(?:${escapedTitle})(?:项目)?(?:的|这块|那块|这边|那边)?`), '').trim();
-        }
-        return out.replace(/^(?:项目|这次|刚才|之前|目前|现在)(?:的|里|上)?/, '').trim();
-      };
+      const { stripPrefix, clientSaidRe } = createSegmentTextHelpers(clientName, targetEng.title);
       const openTasks = tasks.filter(item => item.engagementId === targetEng!.id && !item.done);
       const openWaitings = followUps.filter(item => item.engagementId === targetEng!.id && item.status === 'open' && item.kind === 'waiting');
       const clauses = mergeConditionClauses(segment.text);
@@ -601,8 +618,8 @@ export function findAmbiguousTargetItems(
           }
           continue;
         }
-        if (/^不是/.test(clause) && new RegExp(DATE).test(clause) && !/(?:改成|改到|改为|推迟到|延后到|提前到)/.test(clause)) {
-          pendingNegSubj = stripPrefix(clause.replace(new RegExp(`不是\\s*${DATE}${CLOCK}前?`), '')).trim();
+        if (/^不是/.test(clause) && DATE_RE.test(clause) && !/(?:改成|改到|改为|推迟到|延后到|提前到)/.test(clause)) {
+          pendingNegSubj = stripPrefix(clause.replace(NOT_DATE_CLOCK_RE, '')).trim();
           continue;
         }
         const own = /^(?:我方|我们|咱们|我|乙方)/.test(clause) ||
@@ -610,15 +627,15 @@ export function findAmbiguousTargetItems(
         const customer = !own && (
           /^(?:客户|对方|甲方|他|她|他们|她们)/.test(clause) ||
           ((clauseIndex > 0 || /(?:^|[，,])我(?:方|们)?/.test(paragraph)) && clause.startsWith(clientName)) ||
-          new RegExp(`^${escapedClient}(?:刚才|刚刚|刚|微信上?|电话里?|口头|那头|那边|这边|那儿|这儿){0,2}(?:说|表示|答应|承诺|反馈|讲|提到|负责|会|将|需要|要)`).test(clause)
+          Boolean(clientSaidRe?.test(clause))
         );
         const reschedule = !/(?:预算|金额|报价|合同额|合同金额|总价|阶段)/.test(clause)
-          ? clause.match(new RegExp(`^(.*?)\\s*(?:改成|改到|改为|推迟到|延后到|顺延到|提前到|挪到|调到|调整到|调整为)\\s*(${DATE}${CLOCK})前?(?:\\s*((?:${ACTION})[^，,；。]*))?$`))
+          ? clause.match(RESCHEDULE_CLAUSE_RE)
           : null;
         if (reschedule) {
           const datePart = reschedule[2].trim();
           const rawSubj = stripPrefix(reschedule[1] || pendingNegSubj || '')
-            .replace(new RegExp(`^不是\\s*${DATE}${CLOCK}前?\\s*`), '')
+            .replace(LEADING_NOT_DATE_CLOCK_RE, '')
             .replace(/^(?:我方|我们|咱们|我|乙方|客户|对方|甲方|他|她|他们|她们|说|表示|答应|把|将)+/, '')
             .trim();
           const tailAction = reschedule[3]?.trim() || '';
@@ -671,22 +688,36 @@ export const StateEngine = {
       sourceText: text, mode: context.mode, baseRevision: context.partition.revision, operations: [], warnings: [], createdAt: now };
     if (context.mode !== 'work') { proposal.warnings.push('请在工作空间整理客户项目；生活记录仅在生活空间处理。'); return proposal; }
     const original = context.partition as WorkPartition;
-    const working = JSON.parse(JSON.stringify(original)) as WorkPartition;
+    const working = cloneJson(original);
     working.followUps ||= [];
     working.conditions ||= [];
+    working.artifacts ||= [];
     const normalizedInput = normalizeGroupedNumbers(text);
     const explicitNewName = context.newClientName?.trim();
     const initialClients = findClients(normalizedInput);
     const singleNamedClient = new Set(initialClients.map(item => item.name)).size === 1;
     let boundProjectId: string | undefined;
-    const addOperation = (operation: WorkOperation) => {
-      const existing = proposal.operations.find(item => item.target === operation.target && item.entityId === operation.entityId);
-      if (existing) existing.after = operation.after as any;
+    const workingLists: Record<WorkOperation['target'], Array<{ id: string }>> = {
+      engagement: working.engagements,
+      task: working.tasks,
+      followup: working.followUps,
+      condition: working.conditions,
+      memory: working.memories,
+      artifact: working.artifacts,
+    };
+    const addOperation = <T extends WorkOperation['target']>(operation: Extract<WorkOperation, { target: T }>) => {
+      type Op = Extract<WorkOperation, { target: T }>;
+      const existing = proposal.operations.find((item): item is Op => item.target === operation.target && item.entityId === operation.entityId);
+      if (existing) existing.after = operation.after;
       else proposal.operations.push(operation);
-      const list: any[] = operation.target === 'engagement' ? working.engagements : operation.target === 'task' ? working.tasks : operation.target === 'followup' ? working.followUps : operation.target === 'condition' ? working.conditions : working.memories;
+      const list = workingLists[operation.target];
       const index = list.findIndex(item => item.id === operation.entityId);
-      if (index >= 0) list[index] = operation.after;
-      else if (operation.after) list.push(operation.after);
+      if (index >= 0) {
+        if (operation.after) list[index] = operation.after;
+        else list.splice(index, 1);
+      } else if (operation.after) {
+        list.push(operation.after);
+      }
     };
     if (hasNonWorkLifeContent(text)) proposal.warnings.push('疑似生活内容仍保留在当前输入中，未跨区记账；可编辑或删除原文后再保存。');
     for (const paragraph of normalizedInput.split(/[；;\n。]/).filter(item => item.trim())) {
@@ -838,7 +869,7 @@ export const StateEngine = {
             const obj = postRecvMatch[1].replace(/^(?:把|将)/, '').trim();
             return `提供${obj}`;
           }
-          if (new RegExp(`^(?:${ACTION}).{2,}`).test(cleaned)) return cleaned;
+          if (ACTION_MIN2_RE.test(cleaned)) return cleaned;
           return null;
         };
         const bindOrStageFollowUp = (condText: string): FollowUpItem | undefined => {
@@ -851,16 +882,7 @@ export const StateEngine = {
           const afterAdd = openFollowUps('waiting').filter(w => itemMatchesTitle(w.title, waitingTitle) || itemMatchesTitle(w.title, condText));
           return afterAdd.length === 1 ? afterAdd[0] : undefined;
         };
-        const escapedClient = clientName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const stripContextPrefix = (raw: string) => {
-          let out = raw.trim();
-          if (clientName) out = out.replace(new RegExp(`^(?:跟|和|找|给)?${escapedClient}(?:的|那边|那头|这边|这头)?`), '').trim();
-          if (engagement.title) {
-            const escapedTitle = engagement.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            out = out.replace(new RegExp(`^(?:${escapedTitle})(?:项目)?(?:的|这块|那块|这边|那边)?`), '').trim();
-          }
-          return out.replace(/^(?:项目|这次|刚才|之前|目前|现在)(?:的|里|上)?/, '').trim();
-        };
+        const { stripPrefix: stripContextPrefix, clientSaidRe, clientConfirmedRe } = createSegmentTextHelpers(clientName, engagement.title);
         let postponedWaiting = false;
         let pendingSubjectFromNegatedClause = '';
         let conditionalConsequentPending = false;
@@ -1028,8 +1050,8 @@ export const StateEngine = {
           }
           if (/^(?:不用|不要|别|先别|无需|不必)/.test(clause)) continue;
           if (/^(?:我这边|我们这边|我方|我们|咱们|我)?(?:先)?\s*(?:先等|等着|等待|等他|等她|等对方|等客户|先不动|按兵不动|记一笔等着|等消息)/.test(clause)) continue;
-          if (/^不是/.test(clause) && new RegExp(DATE).test(clause) && !/(?:改成|改到|改为|推迟到|延后到|提前到)/.test(clause)) {
-            pendingSubjectFromNegatedClause = stripContextPrefix(clause.replace(new RegExp(`不是\\s*${DATE}${CLOCK}前?`), '')).trim();
+          if (/^不是/.test(clause) && DATE_RE.test(clause) && !/(?:改成|改到|改为|推迟到|延后到|提前到)/.test(clause)) {
+            pendingSubjectFromNegatedClause = stripContextPrefix(clause.replace(NOT_DATE_CLOCK_RE, '')).trim();
             continue;
           }
           const own = /^(?:我方|我们|咱们|我|乙方)/.test(clause) ||
@@ -1037,13 +1059,13 @@ export const StateEngine = {
           const customer = !own && (
             /^(?:客户|对方|甲方|他|她|他们|她们)/.test(clause) ||
             ((clauseIndex > 0 || /(?:^|[，,])我(?:方|们)?/.test(paragraph)) && clause.startsWith(clientName)) ||
-            new RegExp(`^${escapedClient}(?:刚才|刚刚|刚|微信上?|电话里?|口头|那头|那边|这边|那儿|这儿){0,2}(?:说|表示|答应|承诺|反馈|讲|提到|负责|会|将|需要|要)`).test(clause) ||
-            new RegExp(`^${escapedClient}(?:刚才|刚刚|刚|微信上?|电话里?)?(?:确认|同意|说明)(?:会|将|要|自己|他|她|对方|他们|[^，,；。]{0,8}(?:给我们|给我方|给我|发过来|发来|寄过来|传过来|回传|打过来|打款|付款|回款))`).test(clause) ||
+            Boolean(clientSaidRe?.test(clause)) ||
+            Boolean(clientConfirmedRe?.test(clause)) ||
             /(?:发过来|发来|寄过来|传过来|回传)/.test(clause) ||
             /(?:发给|交给|补给|提供给|回传给|寄给|回复给?|答复给?|通知给?)(?:我们|我方|咱们|我)(?:$|[^A-Za-z0-9\u4e00-\u9fa5])/.test(clause) ||
             /(?:给|向)(?:我们|我方|咱们|我)(?:回电话|回电|打电话|发|交|补|寄|传|提供|回复|答复)/.test(clause)
           );
-          if (!NEGATIVE.test(clause) && !HYPOTHETICAL.test(clause) && !/[?？]|(?:吗|么)$/.test(clause) && !new RegExp(DATE).test(clause)) {
+          if (!NEGATIVE.test(clause) && !HYPOTHETICAL.test(clause) && !/[?？]|(?:吗|么)$/.test(clause) && !DATE_RE.test(clause)) {
             if (/(?:已经|已|刚).*(?:收到|收齐|发过来|发来|传过来|寄过来|补齐|补交|给到|提供|解决|确认清楚)|(?:已收到|已经收到|收到了|已收齐|发过来了|已经发过来|已补齐|已经补齐|已解决|已经解决)$/.test(clause)) {
               const subj = stripContextPrefix(clause).replace(/(?:客户|对方|甲方|他|她|他们|她们|已经|已|刚|把|将|都|全部|收到|收齐|发过来|发来|传过来|寄过来|补齐|补交|给到|提供|解决|确认清楚|了)+/g, '').trim();
               const followUpMatches = subj && !GENERIC_REF.test(subj) ? openFollowUps().filter(f => itemMatchesTitle(f.title, subj)) : openFollowUps('waiting').length === 1 ? openFollowUps('waiting') : [];
@@ -1072,12 +1094,12 @@ export const StateEngine = {
             }
           }
           const reschedule = !/(?:预算|金额|报价|合同额|合同金额|总价|阶段)/.test(clause)
-            ? clause.match(new RegExp(`^(.*?)\\s*(?:改成|改到|改为|推迟到|延后到|顺延到|提前到|挪到|调到|调整到|调整为)\\s*(${DATE}${CLOCK})前?(?:\\s*((?:${ACTION})[^，,；。]*))?$`))
+            ? clause.match(RESCHEDULE_CLAUSE_RE)
             : null;
           if (reschedule) {
             const datePart = reschedule[2].trim();
             const rawSubj = stripContextPrefix(reschedule[1] || pendingSubjectFromNegatedClause || '')
-              .replace(new RegExp(`^不是\\s*${DATE}${CLOCK}前?\\s*`), '')
+              .replace(LEADING_NOT_DATE_CLOCK_RE, '')
               .replace(/^(?:我方|我们|咱们|我|乙方|客户|对方|甲方|他|她|他们|她们|说|表示|答应|把|将)+/, '')
               .trim();
             const tailAction = reschedule[3]?.trim() || '';
@@ -1108,17 +1130,16 @@ export const StateEngine = {
             continue;
           }
           const unclearOwner = !own && !customer && (RESPONSIBILITY_UNCERTAIN.test(clause) || hasBareRespUncertain);
-          const taskPattern = new RegExp(`(${DATE}${CLOCK})前?\\s*(?:(?:我方|我们|咱们|我|乙方|客户|对方|甲方|他|她|他们|她们)(?:这边|那边)?)?\\s*(?:要|需要|必须|得|先|会|将|再|顺便|抽空|亲自|直接)?\\s*(?:过去|过来|去|来(?![电]))?\\s*(?:((?:到?现场|上门|当面|线下)?(?:${ACTION})([^，,；。]*))|(把[^，,；。]*?(?:${ACTION})[^，,；。]*))`, 'g');
-          for (const match of clause.matchAll(taskPattern)) {
+          for (const match of clause.matchAll(WORK_TASK_PATTERN_RE)) {
             const title = (match[4] || match[2]).trim();
             if (title.length < 2) continue;
             if (unclearOwner) { addFollowUp('question', `确认由谁${title}`); continue; }
             if (customer) { addFollowUp('waiting', title, match[1], clauseDateUncertain); continue; }
             upsertTask(title, match[1], undefined, clauseDateUncertain);
           }
-          if ((customer || own) && !new RegExp(DATE).test(clause) && !/(?:预算|金额|报价|合同额|合同金额|总价|阶段)/.test(clause)) {
+          if ((customer || own) && !DATE_RE.test(clause) && !/(?:预算|金额|报价|合同额|合同金额|总价|阶段)/.test(clause)) {
             const clauseWithoutProject = engagement.title ? clause.replace(engagement.title, '') : clause;
-            const action = clauseWithoutProject.match(new RegExp(`(?:负责|会|将|需要|要)?\\s*(?:(${ACTION})([^，,；。]+)|(把[^，,；。]*?(?:${ACTION})[^，,；。]*))`));
+            const action = clauseWithoutProject.match(WORK_CLAUSE_ACTION_RE);
             if (action && !/未定|没确定|没确认|不确定|不提供|不会/.test(clause)) {
               const title = (action[3] || `${action[1]}${action[2]}`).trim();
               if (postponedWaiting && customer && normalizeItemCore(title).object.length < 2) continue;
@@ -1128,7 +1149,7 @@ export const StateEngine = {
           }
           if (RESPONSIBILITY_UNCERTAIN.test(clause)) {
             const stripped = stripContextPrefix(clause);
-            if (!BARE_RESP_UNCERTAIN.test(stripped) || !clauses.some(c => new RegExp(DATE).test(c))) {
+            if (!BARE_RESP_UNCERTAIN.test(stripped) || !clauses.some(c => DATE_RE.test(c))) {
               addFollowUp('question', stripped || clause);
             }
           }
@@ -1145,66 +1166,28 @@ export const StateEngine = {
           }
 
           // 关键商务事实与决策约束沉淀为长期工作事实
-          if (/(?:底线|底价|最低价|成本线|付款方式|付款流程|结款|专票|增值税|分期|预付款|质保金|押金)/.test(clause) && !new RegExp(DATE).test(clause)) {
-            const memId = newId('memory');
-            addOperation({
-              target: 'memory',
-              entityId: memId,
-              before: null,
-              after: {
-                id: memId,
-                mode: 'work',
-                category: 'business',
-                fact: clause.trim(),
-                subject: engagement.clientName || '客户商务事实',
-                topic: '商务底线与付款规则',
-                importance: 5,
-                status: 'active',
-                pinned: true,
-                createdAt: now,
-                sourceIds: [context.sourceMessageId],
-              } as any,
-            });
+          const stageWorkMemory = (category: MemoryItem['category'], subject: string, topic: string, importance: number) => {
+            const memory: MemoryItem = {
+              id: newId('memory'),
+              mode: 'work',
+              category,
+              fact: clause.trim(),
+              subject,
+              topic,
+              importance,
+              status: 'active',
+              pinned: category === 'business',
+              createdAt: now,
+              sourceIds: [context.sourceMessageId],
+            };
+            addOperation({ target: 'memory', entityId: memory.id, before: null, after: memory });
+          };
+          if (/(?:底线|底价|最低价|成本线|付款方式|付款流程|结款|专票|增值税|分期|预付款|质保金|押金)/.test(clause) && !DATE_RE.test(clause)) {
+            stageWorkMemory('business', engagement.clientName || '客户商务事实', '商务底线与付款规则', 5);
           } else if (/(?:决策人|拍板人|负责人是|老板是|董事长|总经理|主管|偏好微信|开会不接|不要打电话|沟通偏好)/.test(clause)) {
-            const memId = newId('memory');
-            addOperation({
-              target: 'memory',
-              entityId: memId,
-              before: null,
-              after: {
-                id: memId,
-                mode: 'work',
-                category: 'person',
-                fact: clause.trim(),
-                subject: engagement.clientName || '关键人脉背景',
-                topic: '决策链与沟通习惯',
-                importance: 5,
-                status: 'active',
-                pinned: false,
-                createdAt: now,
-                sourceIds: [context.sourceMessageId],
-              } as any,
-            });
+            stageWorkMemory('person', engagement.clientName || '关键人脉背景', '决策链与沟通习惯', 5);
           } else if (/(?:必须兼容|不能动|严禁修改|技术约束|信创|私有化部署|老系统架构)/.test(clause)) {
-            const memId = newId('memory');
-            addOperation({
-              target: 'memory',
-              entityId: memId,
-              before: null,
-              after: {
-                id: memId,
-                mode: 'work',
-                category: 'experience',
-                fact: clause.trim(),
-                subject: engagement.title || engagement.clientName || '交付约束',
-                topic: '技术与交付约束',
-                importance: 4,
-                status: 'active',
-                pinned: false,
-                createdAt: now,
-                sourceIds: [context.sourceMessageId],
-              } as any,
-            });
+            stageWorkMemory('experience', engagement.title || engagement.clientName || '交付约束', '技术与交付约束', 4);
           }
         }
         if (hasNonHypotheticalClause) {
@@ -1268,8 +1251,8 @@ export const StateEngine = {
       } else if (life.customCards?.length) {
         for (const card of life.customCards) {
           if (!card.title || card.cardKind === 'checkin') continue;
-          const escaped = card.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const progMatch = clean.match(new RegExp(`(?:打卡|完成(?:了)?|推进)?\\s*《?${escaped}》?\\s*(?:[+＋]\\s*(\\d+)|(?:打卡)?\\s*完成了?\\s*(\\d+)|打卡)`));
+          if (!clean.includes(card.title)) continue;
+          const progMatch = clean.match(getCardProgRe(card.title));
           if (progMatch) {
             const delta = +(progMatch[1] || progMatch[2] || 1);
             card.metricValue = Math.min(card.metricTarget || 100, (card.metricValue || 0) + delta);
@@ -1347,8 +1330,6 @@ export const StateEngine = {
       return false;
     };
 
-    const LIFE_CHINESE_NUM = '[一二两三四五六七八九十百千万零]+';
-    const LIFE_CURR_UNIT = '万元|万块|万|w元|w|千元|千块|千|k|块钱|块|元|米|大洋|rmb';
     const parseLifeAmount = (numRaw: string, unitRaw = ''): number => {
       if (!numRaw) return NaN;
       if (/^\d+(?:\.\d+)?$/.test(numRaw)) {
@@ -1383,7 +1364,7 @@ export const StateEngine = {
       // 3. 收入记录（发工资 / 兼职 / 报销 / 红包 / 卖闲置 / 退押金 / 入账 / 挣了 / 赚了）
       if (/(?:亏了?|亏损|浮亏|缩水|跌了|赔了|被骗|罚款)/.test(clause) && !/(?:赔偿|理赔|赔付)/.test(clause)) continue;
       if (!/损失/.test(clause)) {
-        const received = clause.match(/^(.*?(?:还给我|发了(?:年终奖|奖金)|卖了|卖出|出掉了?|转手了?|退回来?了?|退还了?|退了|(?:闲鱼|转转|二手)[^，,。]{0,4}出了?|出了?))\s*(?:个|了个|了|一把|台|套)?\s*([^¥￥\d，,。；！？]*?)\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*(万|w|千|k|块钱|块|元|米|大洋)?(.*)$/i);
+        const received = matchReceivedIncome(clause);
         if (received) {
           const arrContext = `${received[5]} ${nextClause}`;
           const hasArrivalWord = /(?:钱已收|已收|到卡上?了?|钱已到卡|已到卡|已到账|到账了?|收款了|转过来了)/.test(arrContext);
@@ -1445,7 +1426,7 @@ export const StateEngine = {
       let finalAmount = NaN;
 
       // 句式 A: [前缀/时间/项目] + (实付/花了/付了/出了/用了/刷了/扣了/...) + [金额] + [单位]? + [项目]?
-      const verbFirst = clause.match(new RegExp(`^(.*?)\\s*(?:实付了?|花了?|付了?|消费了?|支出了?|花费了?|用了?|刷了?|扣了?|出了?|垫了?|AA了?)\\s*[¥￥]?\\s*(\\d+(?:\\.\\d+)?|${LIFE_CHINESE_NUM})\\s*(${LIFE_CURR_UNIT})?\\s*(.*)$`, 'i'));
+      const verbFirst = clause.match(LIFE_VERB_FIRST_RE);
       if (verbFirst) {
         const prefix = verbFirst[1].replace(/^(?:今天|刚刚|刚才|昨晚|昨天|前天|早上|上午|中午|下午|晚上|夜里|顺便|另外|还有|又|我|去|在)+/, '').replace(/我$/, '').trim();
         const suffixRaw = verbFirst[4].trim();
@@ -1463,7 +1444,7 @@ export const StateEngine = {
 
       // 句式 A2: 买了/点了/充了/交了 + [明确货币符号或单位金额] + [项目]
       if (Number.isNaN(finalAmount)) {
-        const buyFirst = clause.match(new RegExp(`^(.*?)\\s*(?:买了|点了|充了|交了)\\s*(?:([¥￥])\\s*(\\d+(?:\\.\\d+)?)|(\\d+(?:\\.\\d+)?|${LIFE_CHINESE_NUM})\\s*(${LIFE_CURR_UNIT}))\\s*(.*)$`, 'i'));
+        const buyFirst = clause.match(LIFE_BUY_FIRST_RE);
         if (buyFirst) {
           const parsed = parseLifeAmount(buyFirst[3] || buyFirst[4], buyFirst[5] || '元');
           if (!Number.isNaN(parsed) && parsed > 0) {
@@ -1477,8 +1458,7 @@ export const StateEngine = {
 
       // 句式 B: [可选地点/品牌前缀] + (买了/吃了/喝了/理发/配钥匙/超市/奶茶/蛋挞...) + [项目] + [金额] + [单位]?
       if (Number.isNaN(finalAmount)) {
-        const SCENE_KW = '买了?|吃了?|喝了?|点了?|交了?|充了?|刷了?|打车|滴滴|坐车|地铁|公交|加油|停车费?|洗车|过路费|充电|跑腿|早饭|早餐|午饭|午餐|晚饭|晚餐|夜宵|宵夜|下午茶|咖啡|拿铁|美式|奶茶|果茶|水果|零食|蛋挞|甜品|点心|面包|蛋糕|买菜|生鲜|超市|扫货|百货|日用品|外卖|快递|话费|水费|电费|燃气|网费|房租|物业|电影|理发|洗剪吹|剪发|洗发|配钥匙|开锁|修锁|修车|修鞋|贴膜|干洗|洗衣|打印|复印|挂号|买药|淘宝|京东|拼多多|海底捞|火锅|烧烤|串串';
-        const actionOrScene = clause.match(new RegExp(`^(?:今天|刚刚|刚才|昨晚|昨天|早上|上午|中午|下午|晚上|下班|顺便|另外|还有|又|我|去)*\\s*((?:[\\u4e00-\\u9fa5A-Za-z]{1,8}?(?=${SCENE_KW}))?(?:${SCENE_KW})[^\\d，,。；！？]{0,12}?)\\s*(?:一共|总共|共|是)?\\s*[¥￥]?\\s*(?<![A-Za-z0-9\\-－_])(\\d+(?:\\.\\d+)?)\\s*(${LIFE_CURR_UNIT})?(?!(?:号|日|点|分|秒|岁|周|年|月|天|小时|个|杯|ml|kg|斤|%|折|℃|度|楼|单元|室))`, 'i'));
+        const actionOrScene = clause.match(LIFE_ACTION_OR_SCENE_RE);
         if (actionOrScene && actionOrScene[0].length === clause.length) {
           const parsed = parseLifeAmount(actionOrScene[2], actionOrScene[3] || '');
           if (!Number.isNaN(parsed) && parsed > 0) {
@@ -1490,7 +1470,7 @@ export const StateEngine = {
 
       // 句式 C: 任意项目名称 + 金额 + 明确货币符号或单位 (例: "水杯 60元", "耳机¥299", "猫粮180块")
       if (Number.isNaN(finalAmount)) {
-        const explicitUnit = clause.match(new RegExp(`^([^，,。；！？\\d]{1,14}?)\\s*(?:([¥￥])\\s*(\\d+(?:\\.\\d+)?)|(?<![A-Za-z0-9\\-－_])(\\d+(?:\\.\\d+)?|${LIFE_CHINESE_NUM})\\s*(${LIFE_CURR_UNIT}))$`, 'i'));
+        const explicitUnit = clause.match(LIFE_EXPLICIT_UNIT_RE);
         if (explicitUnit) {
           const candTitle = explicitUnit[1].replace(/^(?:今天|刚刚|刚才|顺便|另外|还有|又|我)+/, '').trim() || '日常开销';
           const unitStr = explicitUnit[5] || '元';
@@ -1555,7 +1535,7 @@ export const StateEngine = {
 
     // 6. 亲友档案与个人深度记忆精准提取
     life.memories ||= [];
-    const newMemories: any[] = [];
+    const newMemories: MemoryItem[] = [];
     const pushLifeMem = (subject: string, topic: string, fact: string, category: 'preference' | 'habit' | 'person' | 'experience' | 'business', importance = 4) => {
       const cleanFact = fact.trim();
       if (!cleanFact || cleanFact.length < 2) return;
@@ -1569,10 +1549,10 @@ export const StateEngine = {
           const badge = cleanFact.startsWith(`【${subject}】`)
             ? `🧠 记忆已收录：${cleanFact}`
             : `🧠 记忆已收录：【${subject}】${cleanFact}`;
-          receipt('relationships' as any, badge);
+          receipt('relationships', badge);
         }
       } else if (!newMemories.some(m => norm(m.fact) === norm(cleanFact))) {
-        const mem = {
+        const mem: MemoryItem = {
           id: newId('memory'),
           mode: 'life',
           category,
@@ -1586,16 +1566,13 @@ export const StateEngine = {
           sourceIds: [],
         };
         newMemories.push(mem);
-        life.memories.push(mem as any);
+        life.memories.push(mem);
         const summaryBadge = cleanFact.startsWith(`【${subject}】`)
           ? `🧠 记忆已收录：${cleanFact}`
           : `🧠 记忆已收录：【${subject}】${cleanFact}`;
-        receipt('relationships' as any, summaryBadge);
+        receipt('relationships', summaryBadge);
       }
     };
-
-    const KIN_TITLES = ['妈妈', '老妈', '母亲', '妈', '爸爸', '老爸', '父亲', '爸', '老婆', '媳妇', '爱人', '妻子', '太太', '老公', '丈夫', '先生', '对象', '女朋友', '女友', '男友', '男朋友', '儿子', '女儿', '闺女', '孩子', '宝宝', '爷爷', '奶奶', '姥姥', '姥爷', '外公', '外婆', '公公', '婆婆', '岳父', '岳母', '丈母娘', '哥哥', '姐姐', '弟弟', '妹妹', '哥', '姐', '弟', '妹', '嫂子', '姐夫', '妹夫', '叔叔', '阿姨', '舅舅', '姑姑', '姑妈', '姨妈', '舅妈', '伯父', '伯母', '大伯', '大妈', '大爷', '表哥', '表姐', '表弟', '表妹', '堂哥', '堂姐', '堂弟', '堂妹', '闺蜜', '室友', '发小', '同学', '同事', '朋友'];
-    const KIN_REGEX = new RegExp('^(?:我|我的|咱|咱们)?(' + KIN_TITLES.join('|') + ')');
     const normalizeKin = (raw: string) => {
       if (/^(?:我|我的|咱|咱们)?(?:老妈|妈|母亲)$/.test(raw)) return raw.startsWith('我') && raw.length === 2 ? '妈' : '妈妈';
       if (/^(?:我|我的|咱|咱们)?(?:老爸|爸|父亲)$/.test(raw)) return raw.startsWith('我') && raw.length === 2 ? '爸' : '爸爸';

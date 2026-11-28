@@ -297,6 +297,7 @@ test('Electron wiring loads production build, keeps web security and authenticat
     safeStorage: { isEncryptionAvailable: () => false },
     Notification: { isSupported: () => false },
     shell: { openExternal: async url => { openedUrls.push(url); } },
+    globalShortcut: { register: () => true, unregisterAll: () => {} },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8'), {
     require: name => name === 'electron' ? electron : name === './desktop-services.cjs' ? desktop : name === './persistence.cjs' ? { createPersistence: async () => ({ request: async () => ({}), close() {} }) } : require(name),

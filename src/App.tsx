@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Settings, Minus, X, RotateCcw, BookOpen } from 'lucide-react';
 import { Repository } from './persistence/repository';
 import type { AppSnapshotV5 } from './persistence/repository';
@@ -17,20 +17,20 @@ import { lifeActionText, routeLifeInput } from './services/lifeRouting';
 import type { DraftController, DraftState } from './services/draftController';
 import type { Engagement, ProjectTaskItem, ProposedChangeSet, WorkOperation, WorkspaceMode, CaptureDraft, ClosureRecord, WorkHome, WorkPartition, FollowUpItem, ConditionIntent, TodoRecord } from './types';
 import type { ConditionLifecycleAction } from './services/conditionIntents';
-import { TodoPanel } from './components/TodoPanel';
-import { Companion } from './components/Companion';
 import type { UpdateCheckResult, UpdatePlatform } from './services/appUpdate';
 import buildInfo from '../shared/build-info.json';
 
-const WorkBench = lazy(() => import('./components/WorkBench').then(m => ({ default: m.WorkBench })));
-const SettingsModal = lazy(() => import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })));
-const AlignmentModal = lazy(() => import('./components/AlignmentModal').then(m => ({ default: m.AlignmentModal })));
-const TrialInfoModal = lazy(() => import('./components/TrialInfoModal').then(m => ({ default: m.TrialInfoModal })));
-const PracticeModal = lazy(() => import('./components/PracticeModal').then(m => ({ default: m.PracticeModal })));
-const ChatPill = lazy(() => import('./components/ChatPill').then(m => ({ default: m.ChatPill })));
-const LivingCardsBoard = lazy(() => import('./components/LivingCardsBoard').then(m => ({ default: m.LivingCardsBoard })));
-const CheckinBoard = lazy(() => import('./components/CheckinBoard').then(m => ({ default: m.CheckinBoard })));
-const MemoryCenter = lazy(() => import('./components/MemoryCenter').then(m => ({ default: m.MemoryCenter })));
+const Companion = lazy(() => import('./components/Companion').then(m => ({ default: memo(m.Companion) })));
+const TodoPanel = lazy(() => import('./components/TodoPanel').then(m => ({ default: memo(m.TodoPanel) })));
+const WorkBench = lazy(() => import('./components/WorkBench').then(m => ({ default: memo(m.WorkBench) })));
+const SettingsModal = lazy(() => import('./components/SettingsModal').then(m => ({ default: memo(m.SettingsModal) })));
+const AlignmentModal = lazy(() => import('./components/AlignmentModal').then(m => ({ default: memo(m.AlignmentModal) })));
+const TrialInfoModal = lazy(() => import('./components/TrialInfoModal').then(m => ({ default: memo(m.TrialInfoModal) })));
+const PracticeModal = lazy(() => import('./components/PracticeModal').then(m => ({ default: memo(m.PracticeModal) })));
+const ChatPill = lazy(() => import('./components/ChatPill').then(m => ({ default: memo(m.ChatPill) })));
+const LivingCardsBoard = lazy(() => import('./components/LivingCardsBoard').then(m => ({ default: memo(m.LivingCardsBoard) })));
+const CheckinBoard = lazy(() => import('./components/CheckinBoard').then(m => ({ default: memo(m.CheckinBoard) })));
+const MemoryCenter = lazy(() => import('./components/MemoryCenter').then(m => ({ default: memo(m.MemoryCenter) })));
 const id = () => crypto.randomUUID();
 
 function hasActiveCheckinReminder() {
@@ -80,6 +80,7 @@ export function App() {
   const [agentRetry, setAgentRetry] = useState<{ text: string; space: WorkspaceMode; sourceId: string; epoch: string; stage?: 'agent' | 'life-mutation' } | null>(null);
   const [todoChoiceAction, setTodoChoiceAction] = useState<'complete' | 'cancel' | 'time'>('complete');
   const [androidVersionInfo, setAndroidVersionInfo] = useState<{ versionCode?: number; versionName?: string }>({});
+  const [narrowViewport, setNarrowViewport] = useState(() => typeof window !== 'undefined' && window.innerWidth < 768);
   const [updateCheck, setUpdateCheck] = useState<{ checking: boolean; result: UpdateCheckResult | null }>({ checking: false, result: null });
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState('');
   const androidVersionRef = useRef<{ versionCode?: number; versionName?: string }>({});
@@ -93,29 +94,34 @@ export function App() {
   const homeSequence = useRef(0);
   const toastSeq = useRef(0);
   const lifeDraftRef = useRef('');
-  lifeDraftRef.current = lifeDraft;
 
   const pending = draftState?.draft.proposal || null;
   const selectedId = draftState?.draft.selectedEngagementId || '';
   const mode = snapshot?.activeMode || 'life';
   modeRef.current = mode;
 
-  function setIssue(message: string, reloadable = false) {
+  const setIssue = useCallback((message: string, reloadable = false) => {
     setIssueText(message);
     setIssueReloadable(Boolean(message && reloadable));
-  }
+  }, []);
 
-  function setToast(message: string) {
+  const setToast = useCallback((message: string) => {
     setToastState(message ? { id: ++toastSeq.current, text: message, undoEventId: '' } : null);
-  }
+  }, []);
 
-  function updateLifeDraft(text: string, expected?: string) {
+  const selectLifeTab = useCallback((nextTab: string) => {
+    setLifeDraft(lifeDraftRef.current);
+    setLifeTab(nextTab);
+  }, []);
+
+  const updateLifeDraft = useCallback((text: string, expected?: string) => {
     if (expected !== undefined && lifeDraftRef.current !== expected) return;
     lifeDraftRef.current = text;
-    setLifeDraft(text);
     if (text) Repository.saveLifeDraft(text);
     else Repository.clearLifeDraft();
-  }
+    // Avoid root App re-renders on every keystroke; sync state when cleared/submitted or tab switches.
+    if (!text || expected !== undefined) setLifeDraft(text);
+  }, []);
 
   function installDraft(draft: CaptureDraft) {
     stopModelRequest();
@@ -183,6 +189,7 @@ export function App() {
       const isAndroidHost = 'LoomaAndroid' in window;
       root.dataset.platform = isAndroidHost ? 'android' : window.electronAPI ? 'desktop' : 'web';
       root.dataset.touch = isAndroidHost || mq?.matches ? 'true' : 'false';
+      setNarrowViewport(window.innerWidth < 768);
     };
     syncPlatformAttrs();
     window.addEventListener('resize', syncPlatformAttrs);
@@ -394,7 +401,7 @@ export function App() {
       if (!target || !['work', 'life'].includes(target.space) || typeof target.id !== 'string') return;
       void (async () => {
         if (!await switchMode(target.space)) return;
-        if (target.space === 'life') setLifeTab(target.id.startsWith(CHECKIN_REMINDER_PREFIX) ? 'checkins' : 'todos');
+        if (target.space === 'life') selectLifeTab(target.id.startsWith(CHECKIN_REMINDER_PREFIX) ? 'checkins' : 'todos');
         setTodoFocus({ space: target.space, id: target.id, requestId: id() });
         await toggleCompact(false);
       })();
@@ -463,7 +470,7 @@ export function App() {
 
   function toggleMemoryFromHeader() {
     if (memoryOpen) { void closeMemory(); return; }
-    if (mode === 'life' && lifeTab === 'memory') { setLifeTab('chat'); return; }
+    if (mode === 'life' && lifeTab === 'memory') { selectLifeTab('chat'); return; }
     void openMemory();
   }
 
@@ -593,6 +600,7 @@ export function App() {
     setSaved(false);
     try {
       await flushDraft();
+      setLifeDraft(lifeDraftRef.current);
       if (next === 'work' && !controller.current) installDraft(await Repository.getCaptureDraft() || createCaptureDraft());
       await Repository.saveWorkspaceMode(next);
       modeRef.current = next;
@@ -1011,31 +1019,46 @@ export function App() {
     }
   }
 
-  if (!snapshot) return startupError ? <RecoveryScreen message={startupError} /> : <div className="recovery-screen" role="status">{t('common.loadingWorkspace')}</div>;
+  const openMemoryRef = useRef(openMemory);
+  openMemoryRef.current = openMemory;
+  const openCompanionMemory = useCallback(() => { void openMemoryRef.current(); }, []);
+  const dismissPendingTodo = useCallback(() => setPendingTodoFloat(null), []);
+  const clearTodoChoices = useCallback(() => setTodoChoices([]), []);
+  const openLifeCards = useCallback(() => selectLifeTab('cards'), [selectLifeTab]);
+  const openLifeTodos = useCallback(() => selectLifeTab('todos'), [selectLifeTab]);
 
-  const { settings } = snapshot, work = snapshot.partitions.work, life = snapshot.partitions.life, stats = Repository.getStats();
-  const reminderCount = mode === 'work' ? (stats.dueTasks || 0) + (stats.dueFollowUps || 0) : 0;
-  const state = deriveCompanionState({ busy: busy || committing, pending: mode === 'work' && !!pending, saved, error: issue, reminderCount });
-  const companion = <Companion state={state} mode={mode} name={settings.personaName} reminderCount={reminderCount} onOpenMemory={mode === 'life' ? () => void openMemory() : undefined} />;
-  const isMobileOrAndroid = typeof navigator !== 'undefined' && (/android|iphone|ipad|ipod/i.test(navigator.userAgent) || (typeof window !== 'undefined' && ('LoomaNative' in window || 'LoomaAndroid' in window)) || (typeof window !== 'undefined' && window.innerWidth < 768));
-
-  const effectiveBuildInfo = {
+  const stats = useMemo(() => (snapshot ? Repository.getStats() : null), [snapshot]);
+  const isMobileOrAndroid = useMemo(
+    () => typeof navigator !== 'undefined' && (
+      /android|iphone|ipad|ipod/i.test(navigator.userAgent)
+      || (typeof window !== 'undefined' && ('LoomaNative' in window || 'LoomaAndroid' in window))
+      || narrowViewport
+    ),
+    [narrowViewport],
+  );
+  const effectiveBuildInfo = useMemo(() => ({
     ...buildInfo,
     ...(androidVersionInfo.versionName ? { productVersion: androidVersionInfo.versionName } : {}),
     ...(androidVersionInfo.versionCode ? { androidVersionCode: androidVersionInfo.versionCode } : {}),
-  };
+  }), [androidVersionInfo.versionCode, androidVersionInfo.versionName]);
 
-  if (compact && !isMobileOrAndroid) {
-    return (
-      <div className="capsule-shell drag-region">
-        <Companion compact state={state} mode={mode} name={settings.personaName} reminderCount={reminderCount} onToggle={() => void toggleCompact(false)} onOpenMemory={() => void openMemory()} />
-      </div>
-    );
-  }
-
-  const modalOpen = practiceOpen || trialInfoOpen || isSettingsOpen || Boolean(exportProject);
-  const memoryModelReady = !!settings.memoryModelEnabled && !!connection?.enabled && !!connection?.configured;
-  const trialContext = {
+  const workTodoChoices = useMemo(() => todoChoices.filter(todo => todo.space === 'work'), [todoChoices]);
+  const lifeTodoChoices = useMemo(() => todoChoices.filter(todo => todo.space === 'life'), [todoChoices]);
+  const reminderCount = snapshot && mode === 'work' && stats ? (stats.dueTasks || 0) + (stats.dueFollowUps || 0) : 0;
+  const state = useMemo(
+    () => deriveCompanionState({ busy: busy || committing, pending: mode === 'work' && !!pending, saved, error: issue, reminderCount }),
+    [busy, committing, mode, pending, saved, issue, reminderCount],
+  );
+  const personaName = snapshot?.settings.personaName || '';
+  const companion = useMemo(
+    () => snapshot ? (
+      <Suspense fallback={null}>
+        <Companion state={state} mode={mode} name={personaName} reminderCount={reminderCount} onOpenMemory={mode === 'life' ? openCompanionMemory : undefined} />
+      </Suspense>
+    ) : null,
+    [snapshot, state, mode, personaName, reminderCount, openCompanionMemory],
+  );
+  const trialContext = useMemo(() => ({
     mode,
     phase: memoryOpen || (mode === 'life' && lifeTab === 'memory')
       ? 'memory'
@@ -1053,7 +1076,24 @@ export function App() {
                   ? 'draft'
                   : 'idle',
     hasError: !!issue,
-  } as const;
+  } as const), [mode, memoryOpen, lifeTab, busy, committing, unknownCapture, closure, pending, draftState?.draft.text, issue]);
+
+  if (!snapshot || !stats) return startupError ? <RecoveryScreen message={startupError} /> : <div className="recovery-screen" role="status">{t('common.loadingWorkspace')}</div>;
+
+  const { settings } = snapshot, work = snapshot.partitions.work, life = snapshot.partitions.life;
+
+  if (compact && !isMobileOrAndroid) {
+    return (
+      <div className="capsule-shell drag-region">
+        <Suspense fallback={null}>
+          <Companion compact state={state} mode={mode} name={settings.personaName} reminderCount={reminderCount} onToggle={() => void toggleCompact(false)} onOpenMemory={openCompanionMemory} />
+        </Suspense>
+      </div>
+    );
+  }
+
+  const modalOpen = practiceOpen || trialInfoOpen || isSettingsOpen || Boolean(exportProject);
+  const memoryModelReady = !!settings.memoryModelEnabled && !!connection?.enabled && !!connection?.configured;
 
   const modalFallback = (
     <div className="modal-shade" role="status">
@@ -1070,7 +1110,7 @@ export function App() {
       <div className="workspace-content" inert={modalOpen}>
         <header className="app-header drag-region">
           <div className="app-header-left no-drag">
-            <a className="wordmark" href="#" onClick={e => e.preventDefault()}>looma</a>
+            <span className="wordmark">looma</span>
             <div className={`space-switch ${mode === 'work' ? 'space-switch--work' : ''}`} aria-label={t('header.workspaceAria')}>
               <button type="button" className={mode === 'work' ? 'active' : ''} aria-label={t('header.workMode')} aria-pressed={mode === 'work'} onClick={() => void switchMode('work')}>{t('header.workModeShort')}</button>
               <button type="button" className={mode === 'life' ? 'active' : ''} aria-label={t('header.lifeMode')} aria-pressed={mode === 'life'} onClick={() => void switchMode('life')}>{t('header.lifeModeShort')}</button>
@@ -1258,11 +1298,11 @@ export function App() {
               <div className="life-tabs-wrapper">
                 <nav className="life-tabs" aria-label={t('app.lifeTabsAria')}>
                   {[['chat', t('app.lifeTabChat')], ['todos', t('app.lifeTabTodos')], ['checkins', t('app.lifeTabCheckins')], ['cards', t('app.lifeTabCards')], ['memory', t('app.lifeTabMemory')]].map(([tab, label]) => (
-                    <button key={tab} type="button" className={lifeTab === tab ? 'active' : ''} onClick={() => setLifeTab(tab)}>{label}</button>
+                    <button key={tab} type="button" className={lifeTab === tab ? 'active' : ''} onClick={() => selectLifeTab(tab)}>{label}</button>
                   ))}
                 </nav>
               </div>
-              <div className="life-panel" key={lifeTab}>
+              <div className="life-panel">
                 <Suspense fallback={<p className="muted small">{t('common.openingLifeSpace')}</p>}>
                   {lifeTab === 'chat' && (
                     <ChatPill
@@ -1273,12 +1313,12 @@ export function App() {
                       onSendMessage={sendLife}
                       draftText={lifeDraft}
                       onDraftTextChange={updateLifeDraft}
-                      onInspectMutation={() => setLifeTab('cards')}
-                      onOpenCards={() => setLifeTab('cards')}
+                      onInspectMutation={openLifeCards}
+                      onOpenCards={openLifeCards}
                       pendingTodo={pendingTodoFloat}
                       onApproveTodo={approveLifeTodo}
-                      onDismissPendingTodo={() => setPendingTodoFloat(null)}
-                      onOpenTodos={() => setLifeTab('todos')}
+                      onDismissPendingTodo={dismissPendingTodo}
+                      onOpenTodos={openLifeTodos}
                     />
                   )}
                   {lifeTab === 'todos' && (
@@ -1287,9 +1327,9 @@ export function App() {
                       space="life"
                       focusId={todoFocus?.space === 'life' ? todoFocus.id : undefined}
                       focusRequestId={todoFocus?.requestId}
-                      choices={todoChoices.filter(todo => todo.space === 'life')}
+                      choices={lifeTodoChoices}
                       choiceAction={todoChoiceAction}
-                      onChoiceDone={() => setTodoChoices([])}
+                      onChoiceDone={clearTodoChoices}
                       onError={setIssue}
                     />
                   )}
@@ -1310,16 +1350,18 @@ export function App() {
           )}
 
           {mode === 'work' && (
-            <TodoPanel
-              key="work"
-              space="work"
-              focusId={todoFocus?.space === 'work' ? todoFocus.id : undefined}
-              focusRequestId={todoFocus?.requestId}
-              choices={todoChoices.filter(todo => todo.space === 'work')}
-              choiceAction={todoChoiceAction}
-              onChoiceDone={() => setTodoChoices([])}
-              onError={setIssue}
-            />
+            <Suspense fallback={<p className="muted small">{t('common.loadingWorkspace')}</p>}>
+              <TodoPanel
+                key="work"
+                space="work"
+                focusId={todoFocus?.space === 'work' ? todoFocus.id : undefined}
+                focusRequestId={todoFocus?.requestId}
+                choices={workTodoChoices}
+                choiceAction={todoChoiceAction}
+                onChoiceDone={clearTodoChoices}
+                onError={setIssue}
+              />
+            </Suspense>
           )}
         </main>
 

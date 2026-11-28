@@ -57,17 +57,6 @@ function harness(reader) {
       if (name === '../persistence/repository') return { Repository: reader };
       if (name === '../services/projectContinuation') return require('../src/services/projectContinuation');
       if (name === '../services/artifacts') return require('../src/services/artifacts');
-      if (name === '../services/artifacts') {
-        const artFile = path.join(process.cwd(), 'src/services/artifacts.ts');
-        const compiledArt = ts.transpileModule(fs.readFileSync(artFile, 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true }, fileName: artFile }).outputText;
-        const m = { exports: {} };
-        vm.runInNewContext(compiledArt, { module: m, exports: m.exports, Date, console, crypto: require('node:crypto'), require(dep) {
-          if (dep === './storage') return { newId: prefix => `${prefix}-${require('node:crypto').randomUUID()}` };
-          if (dep === '../i18n/domain') return require('../src/i18n/domain');
-          return require(dep);
-        } });
-        return m.exports;
-      }
       throw new Error(`Unexpected dependency ${name}`);
     },
   }, { filename });

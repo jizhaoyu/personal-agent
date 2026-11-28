@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "esModuleInterop": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.d.ts", "src/services/androidBridge.ts", "tests/**/*.ts"],
+  "exclude": [
+    "tests/capture-v5.test.ts",
+    "tests/checkins.test.ts",
+    "tests/core.test.ts",
+    "tests/model-boundaries-v5.test.ts",
+    "tests/personal-agent.test.ts",
+    "tests/trial-language.test.ts",
+    "tests/workflow.test.ts"
+  ]
+}

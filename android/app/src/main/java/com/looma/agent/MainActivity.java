@@ -18,21 +18,27 @@ import android.view.WindowManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.OutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final String ENTRY_URL = "file:///android_asset/www/index.html";
     private static final int REQUEST_FILE_CHOOSER = 4101;
     private static final int REQUEST_EXPORT_BACKUP = 4102;
 
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private WebView webView;
     private JSONObject pendingTodoFocus;
     private boolean pageReady;
@@ -97,7 +103,7 @@ public class MainActivity extends Activity {
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);
             settings.setDatabaseEnabled(true);
-            settings.setAllowFileAccess(true);
+            settings.setAllowFileAccess(false);
             settings.setAllowContentAccess(false);
             settings.setAllowFileAccessFromFileURLs(true);
             settings.setAllowUniversalAccessFromFileURLs(false);
@@ -127,6 +133,34 @@ public class MainActivity extends Activity {
                 public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                     String reqUrl = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
                     return !reqUrl.startsWith("file:///android_asset/www/");
+                }
+
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    Uri reqUri = request != null ? request.getUrl() : null;
+                    if (reqUri != null && "file".equalsIgnoreCase(reqUri.getScheme())) {
+                        String raw = reqUri.toString();
+                        boolean safeAsset = false;
+                        try {
+                            if (!raw.contains("\\") && !raw.toLowerCase(Locale.US).contains("%2e")) {
+                                String normalized = URI.create(raw).normalize().getPath();
+                                safeAsset = normalized != null && normalized.startsWith("/android_asset/www/") && !normalized.contains("..");
+                            }
+                        } catch (Exception ignored) {
+                            safeAsset = false;
+                        }
+                        if (!safeAsset) {
+                            return new WebResourceResponse(
+                                    "text/plain",
+                                    "UTF-8",
+                                    403,
+                                    "Forbidden",
+                                    null,
+                                    new ByteArrayInputStream(new byte[0])
+                            );
+                        }
+                    }
+                    return super.shouldInterceptRequest(view, request);
                 }
 
                 @Override public void onPageFinished(WebView view, String url) {
@@ -383,7 +417,7 @@ public class MainActivity extends Activity {
         if (decor != null) {
             decor.requestApplyInsets();
         }
-        TodoScheduler.reconcile(this);
+        TodoScheduler.reconcileAsync(this);
         publishTodoCapabilities();
         dispatchTodoFocus(40);
     }
@@ -541,36 +575,40 @@ public class MainActivity extends Activity {
                 notifyBackupExportResult(requestId, false, true, "");
                 return;
             }
-            Uri uri = data.getData();
-            OutputStream out = null;
-            try {
+            final Uri uri = data.getData();
+            final byte[] safeBytes = bytes != null ? bytes : new byte[0];
+            ioExecutor.execute(() -> {
+                OutputStream out = null;
                 try {
-                    out = getContentResolver().openOutputStream(uri, "wt");
-                } catch (Throwable ignored) {
-                    out = getContentResolver().openOutputStream(uri);
-                }
-                if (out == null) {
-                    notifyBackupExportResult(requestId, false, false, "无法写入所选文件位置。");
-                    return;
-                }
-                out.write(bytes != null ? bytes : new byte[0]);
-                out.flush();
-                notifyBackupExportResult(requestId, true, false, "");
-            } catch (Throwable t) {
-                notifyBackupExportResult(requestId, false, false, "文件写入失败，请换一个目录重试。");
-            } finally {
-                if (out != null) {
                     try {
-                        out.close();
+                        out = getContentResolver().openOutputStream(uri, "wt");
                     } catch (Throwable ignored) {
+                        out = getContentResolver().openOutputStream(uri);
+                    }
+                    if (out == null) {
+                        notifyBackupExportResult(requestId, false, false, "无法写入所选文件位置。");
+                        return;
+                    }
+                    out.write(safeBytes);
+                    out.flush();
+                    notifyBackupExportResult(requestId, true, false, "");
+                } catch (Throwable t) {
+                    notifyBackupExportResult(requestId, false, false, "文件写入失败，请换一个目录重试。");
+                } finally {
+                    if (out != null) {
+                        try {
+                            out.close();
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
-            }
+            });
         }
     }
 
     @Override
     protected void onDestroy() {
+        ioExecutor.shutdownNow();
         if (pendingFileChooserCallback != null) {
             try {
                 pendingFileChooserCallback.onReceiveValue(null);
